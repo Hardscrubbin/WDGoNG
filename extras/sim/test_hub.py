@@ -92,6 +92,7 @@ open(SIGNERS, "w").write("%s %s" % (hub.SIGNER_IDENTITY, open(KEY + ".pub").read
 hub.signers_file = lambda: SIGNERS
 sh("git", "init", "-q", "-b", "main", HUB)
 publish()
+OLD_RELEASE = {n: open(os.path.join(HUB, n), "rb").read() for n in ("index.json", "index.json.sig")}
 os.makedirs(os.path.dirname(hub.config_file()), exist_ok=True)
 json.dump({"url": HUB}, open(hub.config_file(), "w"))
 
@@ -201,6 +202,48 @@ ok, why = refuses(lambda: hub.verify_index(hub.sync()), "signature is NOT valid"
 check(ok, "valid key but wrong namespace -> rejected")
 check(hub.status({"id": "hub_speedo", "sha": hub.installed()["hub_speedo"]["sha"], "api": 1}) == "installed",
       "the installed copy was never touched by any failed attempt")
+
+print("\n[5b] release numbers (catalog_seq) against rollback")
+def seq_of(rel="index.json"):
+    return json.load(open(os.path.join(HUB, rel)))["catalog_seq"]
+def build(*a):
+    return subprocess.run([sys.executable, os.path.join(TOOLS, "hub_build_index.py"), HUB, *a],
+                          capture_output=True, text=True)
+def snapshot():
+    return {n: open(os.path.join(HUB, n), "rb").read() for n in ("index.json", "index.json.sig")}
+def restore(snap, msg):
+    for n, b in snap.items():
+        open(os.path.join(HUB, n), "wb").write(b)
+    git("add", "-A"); git("commit", "-q", "--allow-empty", "-m", msg)
+check(json.loads(OLD_RELEASE["index.json"])["catalog_seq"] == 1, "first numbered release = 1")
+publish()
+good = snapshot(); n = seq_of()
+hub.verify_index(hub.sync())                # the device records release n
+build("--out", "pending/index.json")
+check(open(os.path.join(HUB, "pending", "index.json"), "rb").read() == good["index.json"],
+      "unchanged catalogue -> same number, byte-identical candidate (CI == local rebuild)")
+m["extra"]["version"] = "1.2.0"; json.dump(m, open(mf, "w"))
+build("--out", "pending/index.json")
+check(json.load(open(os.path.join(HUB, "pending", "index.json")))["catalog_seq"] == n + 1,
+      "a changed catalogue gets exactly the next number")
+m["extra"]["version"] = "1.1.0"; json.dump(m, open(mf, "w"))
+shutil.rmtree(os.path.join(HUB, "pending"))
+restore(OLD_RELEASE, "replay the first signed release")
+ok, why = refuses(lambda: hub.verify_index(hub.sync()), "OLDER")
+check(ok, "an older, validly signed catalogue is refused (%s)" % why)
+unnum = json.loads(good["index.json"]); del unnum["catalog_seq"]
+open(os.path.join(HUB, "index.json"), "w").write(json.dumps(unnum))
+os.unlink(os.path.join(HUB, "index.json.sig"))   # ssh-keygen would ask before overwriting
+sh("ssh-keygen", "-Y", "sign", "-f", KEY, "-n", hub.NAMESPACE, os.path.join(HUB, "index.json"))
+git("add", "-A"); git("commit", "-q", "-m", "unnumbered")
+ok, why = refuses(lambda: hub.verify_index(hub.sync()), "no release number")
+check(ok, "an unnumbered catalogue after a numbered one is refused")
+restore(good, "back to the last good release")
+check(seq_of() == n and "hub_speedo" in hub.verify_index(hub.sync()), "the last good release syncs again")
+open(os.path.join(HUB, "index.json"), "w").write("{broken")
+r = build("--out", "pending/index.json")
+check(r.returncode == 1 and "not valid JSON" in r.stdout, "a broken release file stops the build (no reset to 1)")
+restore(good, "restore after broken")
 
 print("\n[6] uninstall")
 check(hub.uninstall("hub_speedo") and not os.path.exists(os.path.join(wx.extras_root(), "hub_speedo")), "removed")
