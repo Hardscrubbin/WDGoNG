@@ -151,7 +151,7 @@ for serial / GPIO / raw-socket access.
 
 | Screen | Keys |
 |---|---|
-| **LoRa Mesh chat** | **Ctrl+T** flip MeshCore ⇄ Meshtastic · **←/→** cycle band/region |
+| **Mesh Messaging chat** | **Ctrl+T** flip MeshCore ⇄ Meshtastic · **←/→** cycle band/region |
 | **Cluster fleet** | **↑/↓** select node · **←/→** pin a node's band · **A** adopt a join request · **X** stop the fleet |
 | **ADS-B tracks map** | **A** toggle aircraft tracks · **K** export the current view to KML · **C** cycle coverage overlay |
 | **433 Hunter** | **K** learn the fob in the target window · **J** reset the target to the car-key default |
@@ -367,7 +367,7 @@ choose which radio serves what, or let `auto` keep the ESP32 as primary.
 
 ### Radios & add-ons — ADDONS
 
-- **LoRa Mesh** — one entry for both stacks: **MeshCore** and native **[Meshtastic](https://meshtastic.org)**, under a
+- **Mesh Messaging** — LoRa mesh chat, one entry for both stacks: **MeshCore** and native **[Meshtastic](https://meshtastic.org)**, under a
   single picker (stack → region / band → preset), a shared chat and a node panel on **TAB**.
   Every node the radio hears is saved to loot (deduped, uploaded to WDGWars) and, if it
   advertised a position, drawn on the map — MeshCore as a purple diamond, Meshtastic as a
@@ -375,7 +375,8 @@ choose which radio serves what, or let `auto` keep the ESP32 as primary.
   flips MeshCore ⇄ Meshtastic (and **←/→** cycles the band). If the **LoRa rail is already
   powered** when the game starts, the last-used configured stack auto-resumes in the
   background; if nothing is configured the radio idles, and if the rail is off nothing
-  mesh-related starts.
+  mesh-related starts. The rail itself is switched in **SYSTEM › LoRa** (like GPS and SDR);
+  opening Mesh Messaging with it off asks to power it first.
 - **WDGWars Chat** ([Reticulum](https://reticulum.network) / LXMF, over the TCP hub or LoRa).
 - **RTL-SDR tools** — **ADS-B Radar** (live aircraft + track log + KML export), **433 MHz
   Scanner**, **Emergency Radio** (fire VHF / police TETRA detector), **433 Hunter** (fox-hunt
@@ -410,6 +411,7 @@ choose which radio serves what, or let `auto` keep the ESP32 as primary.
 ### System — SYSTEM
 
 Hardware toggles (**GPS / LoRa / SDR / USB** power rails), **Radio (WiFi card)** matrix,
+**Multi-Card Monitor** (preview of a passive multi-card Wi-Fi scan plan: cards, channels, coverage),
 **Whitelist** (ignore your own MACs), **Reboot ESP32**, **Flash ESP32**, **Update Game**,
 **Backup / Restore Data**, **Session Data** (browse/delete loot sessions), **Captured Data**
 (Evil Twin / portal credential history), **Upload WPA-SEC / WiGLE**.

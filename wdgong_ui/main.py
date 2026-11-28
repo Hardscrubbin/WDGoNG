@@ -80,7 +80,7 @@ TABS = [
     ("ADDONS", WARN, [
         ("x", "BLE HID (WIP)",    "_bt_hid_wip",            "_bt_hid_wip",  None),
         ("i", "HID Type (WIP)",   "_bt_hid_wip",            "_bt_hid_wip",  None),
-        ("9", "LoRa Mesh",        "_lora_mesh",             "_lora_mesh",   None),
+        ("9", "Mesh Messaging",   "_lora_mesh",             "_lora_mesh",   None),
         ("w", "WDGWars Chat",     "_wdgwars",               "wdgwars",      None),
         ("u", "WDGWars Sync",     "_wdgwars_sync",          "_wdg_sync",    None),
         ("k", "WDGWars Pair",     "_wdgwars_pair",          "_wdg_pair",    None),
@@ -101,7 +101,7 @@ TABS = [
         ("x", "STOP ALL",         "stop",                   "_stop_all",    None),
         ("r", "Reboot ESP32",     "_reboot_esp32",          "_reboot",      None),
         ("g", "GPS",              "_toggle_gps",            "_gps_toggle",  None),
-        ("l", "LoRa Mesh",        "_lora_mesh",             "_lora_mesh",   None),
+        ("l", "LoRa",             "_toggle_lora",           "_lora_toggle", None),
         ("d", "SDR",              "_toggle_sdr",            "_sdr_toggle",  None),
         ("b", "USB",              "_toggle_usb",            "_usb_toggle",  None),
         ("w", "Whitelist",        "_whitelist",             "_wl_screen",   None),
@@ -151,7 +151,7 @@ MENU_DESC = {
     # ADDONS
     "BLE HID (WIP)": "Emulate a keyboard/mouse over BLE - work in progress.",
     "HID Type (WIP)": "Type text as a BLE HID device - work in progress.",
-    "LoRa Mesh": "Pick MeshCore or Meshtastic, set region/band + preset, then chat (off-grid).",
+    "Mesh Messaging": "LoRa mesh chat: pick MeshCore or Meshtastic, set region/band + preset, then chat (off-grid).",
     "WDGWars Chat": "WDGWars chat over Reticulum/LXMF (game).",
     "WDGWars Sync": "Upload wardriving/ADS-B/MeshCore loot to the WDGWars portal.",
     "Cluster Wardrive": "XIAO acts as ESP-NOW core for a node fleet; streams fleet hits over serial.",
@@ -173,7 +173,7 @@ MENU_DESC = {
     "STOP ALL": "Stop all running attacks and scans.",
     "Reboot ESP32": "Reboot the ESP32 firmware.",
     "GPS": "Toggle the GPS receiver (position, fix).",
-    "LoRa": "Toggle the LoRa power rail (SX1262).",
+    "LoRa": "Toggle the LoRa power rail (SX1262). Off also stops MeshCore / Meshtastic.",
     "SDR": "Toggle power to the RTL-SDR dongle.",
     "USB": "Toggle the USB port power (AIO GPIO).",
     "Whitelist": "Edit the ignored-MAC whitelist.",
@@ -218,6 +218,7 @@ TERM = [
 # When launched with the module OFF, the game asks before enabling it.
 ADDON_DEPS = {
     "_meshcore":      ("lora", "LoRa", "MeshCore Messenger"),
+    "_lora_mesh":     ("lora", "LoRa", "Mesh Messaging"),
     "_sdr_adsb":      ("sdr",  "SDR",  "ADS-B Radar"),
     "_sdr_433":       ("sdr",  "SDR",  "433 MHz Scanner"),
     "_sdr_grab433":   ("sdr",  "SDR",  "433 Capture"),
@@ -1712,7 +1713,10 @@ def main():
                 _dp_item, _dp_kind = dep_prompt[0], dep_prompt[1]
                 dep_prompt = None
                 bk.enable_module(_dp_kind)
-                dispatch(_dp_item)          # module now powered -> open the addon
+                if bk.module_ready(_dp_kind) or not bk.aio_present():   # no AIO: nothing to confirm
+                    dispatch(_dp_item)      # module now powered -> open the addon
+                else:
+                    bk.set_status("%s did not power up - see the terminal" % _dp_kind.upper())
             if is_key_pressed(KEY_N):
                 dep_prompt = None
         items = TABS[tab][2]
@@ -2897,7 +2901,12 @@ def main():
         lora_run = bk.lora_on(); sdr_run = bk.sdr_on(); sdr_rail = bk.sdr_enabled()
         hx = chip(cx0, esp_lbl, bk.connected)
         hx = chip(int(hx) + 16, gps_lbl, bool(bk.state and bk.state.gps_fix_valid), warn=bk.gps_on)
-        hx = chip(int(hx) + 16, "LoRa" + (" ON" if lora_run else " off"), lora_run)
+        # LoRa: green when a mesh stack runs, amber when only the rail is powered
+        # (SYSTEM > LoRa on, no stack picked yet), grey when off - like RADIO below
+        lora_run = bk.mesh_running()            # MeshCore or Meshtastic
+        _lora_pwr = lora_run or bk.lora_rail()
+        hx = chip(int(hx) + 16, "LoRa" + (" ON" if lora_run else (" idle" if _lora_pwr else " off")),
+                  lora_run, warn=_lora_pwr)
         # RADIO: green when a mode is live (ADSB/433/SVC), amber when the rail is
         # powered but idle, grey when off — mirrors the OG ('SDR', _sdr_enabled) light
         radio_lbl = ("RADIO " + (bk.sdr_mode().upper().replace("EMERGENCY", "SVC").replace("KEYHUNT", "433").replace("GRAB433", "CAP"))) if sdr_run \
@@ -3408,7 +3417,7 @@ def main():
             pw, ph = 720, 400; px0 = (W - pw) // 2; py0 = (H - ph) // 2
             _acc = C(45, 220, 130) if _mt else PURPLE
             cyber_panel(px0, py0, pw, ph, _acc)
-            gtext(dispB, "LORA MESH", px0 + 28, py0 + 20, 26, HI, 1)
+            gtext(dispB, "MESH MESSAGING", px0 + 28, py0 + 20, 26, HI, 1)
             _act = bk.mesh_stack()
             _am = ("active: " + _act) if _act else "active: none"
             text(mono, _am, px0 + pw - 28 - tw(mono, _am, 14), py0 + 28, 14, DIM)

@@ -2804,43 +2804,42 @@ class Backend:
         aio = self._mgr("aio")
         try:
             if aio and aio.is_installed():
-                aio.toggle("lora", on)
+                if aio.toggle("lora", on) is not False:
+                    self._lora_rail = bool(on)      # every rail switch passes here
+                else:
+                    self._term("[LoRa] AIO did not confirm the switch", "warn")
                 if on:
                     time.sleep(0.4)
         except Exception as exc:
             self._term(f"[LoRa] AIO toggle: {exc}", "warn")
 
     def _act_lora(self):
-        lora = self._mgr("lora")
-        if lora is None:
-            self._term("[LoRa] manager unavailable", "warn"); return
+        """SYSTEM > LoRa: power the LoRa module rail on / off, like GPS and SDR.
+        ON only powers the SX1262 (pick a stack in ADDONS > Mesh Messaging). OFF
+        stops our MeshCore / Meshtastic first and then cuts the rail; it is
+        refused while an outside meshtasticd holds the radio, or while MeshCore
+        has not confirmed its stop (the same rules as quitting the game)."""
+        aio = self._mgr("aio")
+        if not (aio and aio.is_installed()):
+            self._term("[LoRa] no AIO board - LoRa power cannot be switched here", "warn"); return
         if not self._claim_mesh_op():               # serialized with stack switches
             self._term("[LoRa] radio switch already in progress...", "warn"); return
         def run():
             try:
-                if getattr(lora, "running", False):
-                    try:
-                        stopped = lora.stop()
-                    except Exception as exc:
-                        self._term(f"[LoRa] stop failed: {exc}", "warn")
-                        stopped = False
-                    if stopped is False:            # thread still up: rail stays on
-                        self._report_radio_busy()
-                        return
-                    self._cut_lora_rail(); self._term("[LoRa] stopped", "warn")
-                else:
-                    holder = self._meshtasticd_holder()
-                    if holder:                      # meshtasticd owns the SX1262
-                        self._report_radio_held(holder, "[LoRa]")
-                        return
-                    self._aio_lora(True)                    # power the SX1262 rail FIRST
-                    lora.start_meshcore(self._lora_region())
-                    self._wire_meshcore()
-                    if getattr(lora, "running", False):
-                        self._term("[LoRa] MeshCore started", "ok")
+                if self.module_ready("lora"):
+                    self._apply_rail_target("lora", False)
+                    if self.module_ready("lora"):
+                        self._term("[LoRa] still powered (radio busy - see above)", "warn")
                     else:
-                        self._cut_lora_rail()
-                        self._term("[LoRa] SX1262 init failed (AIO/antenna?)", "warn")
+                        self._term("[LoRa] module off", "warn")
+                else:
+                    self._apply_rail_target("lora", True)
+                    if self.lora_rail():
+                        self._term("[LoRa] module on - pick MeshCore or Meshtastic in "
+                                   "ADDONS > Mesh Messaging", "ok")
+                    else:
+                        self._term("[LoRa] could not power the module", "warn")
+                self._publish_live_stack()          # the mesh screen shows what really runs
             except Exception as exc:
                 self._term(f"[LoRa] {exc}", "warn")
             finally:
@@ -3177,19 +3176,44 @@ class Backend:
     def mt_preset_current(self) -> str:
         return self._mesh.get("mt_preset", "LONG_FAST")
 
+    def _mt_apply_live(self, fn, what: str) -> None:
+        """Apply a Meshtastic setting to the running daemon under the mesh-op lock,
+        so SYSTEM > LoRa OFF (or a stack switch) cannot cut the radio mid-change.
+        A busy lock is waited for (up to 20 s) instead of dropping the change, and
+        of several quick changes of the same setting only the newest is sent."""
+        m = self._mgrs.get("meshtastic")
+        if not (m and getattr(m, "running", False)):
+            return
+        gens = self.__dict__.setdefault("_mt_cfg_gen", {})
+        gens[what] = gen = gens.get(what, 0) + 1
+        def run():
+            deadline = time.time() + 20.0
+            while not self._claim_mesh_op():
+                if gens.get(what) != gen:
+                    return                          # a newer change of it will be sent
+                if time.time() > deadline:
+                    self._term("[MESH] radio busy - %s saved, applied on the next start" % what, "warn")
+                    return
+                time.sleep(0.2)
+            try:
+                mm = self._mgrs.get("meshtastic")
+                if gens.get(what) == gen and mm is not None and getattr(mm, "running", False):
+                    fn(mm)
+            except Exception as exc:
+                self._term("[MESH] %s: %s" % (what, exc), "warn")
+            finally:
+                self._mesh_switching = False
+        self._thread(run, "mt-cfg")
+
     def mt_set_region(self, key: str) -> None:
         self._mesh["mt_region"] = key
         self._save_mesh_settings()
-        m = self._mgrs.get("meshtastic")
-        if m and getattr(m, "running", False):
-            self._thread(lambda: m.set_region(key), "mt-cfg")
+        self._mt_apply_live(lambda m: m.set_region(key), "region")
 
     def mt_set_preset(self, key: str) -> None:
         self._mesh["mt_preset"] = key
         self._save_mesh_settings()
-        m = self._mgrs.get("meshtastic")
-        if m and getattr(m, "running", False):
-            self._thread(lambda: m.set_preset(key), "mt-cfg")
+        self._mt_apply_live(lambda m: m.set_preset(key), "preset")
 
     def mt_name(self) -> str:
         m = self._mgrs.get("meshtastic")
@@ -3198,9 +3222,7 @@ class Backend:
     def mt_set_name(self, long_name: str, short_name: str = "") -> None:
         self._mesh["mt_name"] = long_name
         self._save_mesh_settings()
-        m = self._mgrs.get("meshtastic")
-        if m and getattr(m, "running", False):
-            self._thread(lambda: m.set_owner(long_name, short_name), "mt-cfg")
+        self._mt_apply_live(lambda m: m.set_owner(long_name, short_name), "name")
 
     # ---- LoRa Mesh stack arbiter (MeshCore <-> Meshtastic on the shared SX1262) ----
     def mesh_stack(self) -> str:
@@ -5991,6 +6013,37 @@ class Backend:
 
     def sdr_mode(self) -> str:
         m = self._mgrs.get("sdr"); return str(getattr(m, "mode", "")) if m else ""
+
+    def aio_present(self) -> bool:
+        """An AIO board is installed (module power can be switched and read back)."""
+        try:
+            aio = self._mgr("aio")
+            return bool(aio and aio.is_installed())
+        except Exception:
+            return False
+
+    def mesh_running(self) -> bool:
+        """A LoRa mesh stack (MeshCore OR Meshtastic) is running right now."""
+        if self.lora_on():
+            return True
+        mt = self._mgrs.get("meshtastic")
+        return bool(mt and getattr(mt, "running", False))
+
+    def lora_rail(self) -> bool:
+        """True when the AIO LoRa power rail is on (the HUD's amber 'LoRa idle'). Cheap
+        cached flag kept by _aio_lora(); read once from the AIO in the background
+        at first use (pinctrl is a subprocess - never per frame)."""
+        if getattr(self, "_lora_rail", None) is None and not getattr(self, "_lora_rail_reading", False):
+            self._lora_rail_reading = True
+            def read():
+                try:
+                    v = self.module_ready("lora")
+                except Exception:
+                    v = False
+                if getattr(self, "_lora_rail", None) is None:   # a switch meanwhile wins
+                    self._lora_rail = v
+            threading.Thread(target=read, daemon=True, name="lora-rail").start()
+        return bool(getattr(self, "_lora_rail", False))
 
     def sdr_enabled(self) -> bool:
         """True when the AIO SDR power rail is on (RTL dongle powered) — mirrors the
