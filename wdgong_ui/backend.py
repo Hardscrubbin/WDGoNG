@@ -1587,6 +1587,36 @@ class Backend:
         except Exception:
             return ""
 
+    # ---- M1 multi-card monitor PREVIEW (read-only, no listening) ----------
+    # Pure inventory + plan computation. Touches no radio, starts no capture.
+    def monitor_cards(self) -> list:
+        """Read-only list of monitor-capable host Wi-Fi cards (see
+        radio_detect.monitor_cards). Returns [] on any failure/non-Linux."""
+        try:
+            from watchdogs import radio_detect
+            return radio_detect.monitor_cards()
+        except Exception:
+            return []
+
+    def monitor_iw_ok(self) -> bool:
+        """False when the `iw` tool is missing (then no card's channels can be read)."""
+        try:
+            from watchdogs import radio_detect
+            return radio_detect.iw_available()
+        except Exception:
+            return False
+
+    def monitor_plan(self, cards, band, dwell_ms, pins=None) -> dict:
+        """Compute the passive multi-card channel plan for already-fetched
+        `cards` (see channel_plan.split_plan). Pure math, no side effects."""
+        try:
+            from watchdogs import channel_plan as chplan
+            return chplan.split_plan(cards, band=band, dwell_ms=dwell_ms, pins=pins)
+        except Exception:
+            return {"band": band, "dwell_ms": dwell_ms, "per_card": {},
+                    "covered": [], "requested": [], "total_usable": [], "coverage_pct": 0,
+                    "max_cycle_ms": 0, "unassignable": [], "pin_issues": []}
+
     def set_wardrive(self, cmd) -> None:
         """Enable continuous wardriving for `cmd` ('scan_networks'/'scan_bt'), or None to stop."""
         self._wardrive = cmd

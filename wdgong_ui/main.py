@@ -31,6 +31,7 @@ try:
     from watchdogs.basemap import Basemap, lonlat_to_tile, tile_corner
 except Exception:
     Basemap = None
+from watchdogs import channel_plan as chplan   # M1 passive multi-card monitor PLAN (pure math, no radio)
 import wdgo_extras   # EXTRAS platform — pure stdlib, no raylib (see docs/EXTRAS_spec.md)
 import wdgo_extras_hub   # EXTRAS hub client (signed index, checksum-verified installs)
 
@@ -105,6 +106,7 @@ TABS = [
         ("b", "USB",              "_toggle_usb",            "_usb_toggle",  None),
         ("w", "Whitelist",        "_whitelist",             "_wl_screen",   None),
         ("y", "Radio (WiFi card)","_radio_matrix",          "_radio_mx",    None),
+        ("m", "Multi-Card Monitor","_monitor_preview",      "_mon_preview", None),
         ("u", "Upload WPA-SEC",   "_wpasec_upload",         "_wpasec_up",   None),
         ("p", "Download WPA-SEC", "_wpasec_download",       "_wpasec_dl",   None),
         ("v", "Upload WiGLE",     "_wigle_upload",          "_wigle_up",    None),
@@ -176,6 +178,7 @@ MENU_DESC = {
     "USB": "Toggle the USB port power (AIO GPIO).",
     "Whitelist": "Edit the ignored-MAC whitelist.",
     "Radio (WiFi card)": "Pick ESP32 or a host AC1200 card per WiFi function (both connected).",
+    "Multi-Card Monitor": "PREVIEW (experimental): passive multi-card Wi-Fi scan plan. Shows cards + channel plan only, starts no listening.",
     "Upload WPA-SEC": "Upload handshakes to WPA-sec (cloud cracking).",
     "Download WPA-SEC": "Download cracked passwords from WPA-sec.",
     "Upload WiGLE": "Upload wardriving CSV to wigle.net (needs WDG_WIGLE_NAME + WDG_WIGLE_TOKEN).",
@@ -479,6 +482,7 @@ def main():
     portal_sel = 0           # cursor in portal picker
     portal_list = []         # [(name, html|None), ...]
     et_pending = False       # waiting for a scan to open the net picker
+    scan_ready = False       # a scan finished while a radio screen was up: show it after ESC
     # messenger screens (MeshCore / WDGWars chat)
     msg_screen = None        # None | "meshcore" | "wdgwars"
     msg_buf = ""             # compose input
@@ -527,6 +531,12 @@ def main():
     wl_screen = False        # whitelist editor
     radio_screen = False     # radio matrix (ESP32 vs host WiFi card)
     radio_sel = 0
+    mon_screen = False       # M1 multi-card monitor PLAN PREVIEW (read-only, no listening)
+    mon_cards = []           # cached monitor-capable card inventory (radio_detect.monitor_cards)
+    mon_band = chplan.BAND_BOTH  # which band the preview plan covers ("2.4"/"5"/"both")
+    mon_dwell = chplan.DEFAULT_DWELL_MS  # dwell time per channel in ms (preview only)
+    mon_scroll = 0           # first card row shown (more cards than fit on screen)
+    mon_iw = True            # the `iw` tool is present (read at open / [R])
     wl_sel = 0               # selected whitelist entry
     wl_scan = False          # scan-&-select sub-mode
     wl_scan_sel = 0
@@ -628,6 +638,7 @@ def main():
         nonlocal et_screen, et_mode, et_sel, et_selected, portal_sel, portal_list, et_pending
         nonlocal msg_screen, msg_buf, msg_scroll, prox_screen, wl_screen, wl_sel, wl_scan
         nonlocal radio_screen, radio_sel
+        nonlocal mon_screen, mon_cards, mon_band, mon_dwell, mon_scroll, mon_iw
         nonlocal flash_screen, flash_sel, mc_region_screen, mc_region_sel
         nonlocal comp_screen, comp_sel, comp_scroll, cluster_screen, pair_screen
         nonlocal active_extra, _extras, sel
@@ -712,9 +723,23 @@ def main():
         # whitelist editor
         if cmd == "_whitelist":
             wl_screen = True; wl_sel = 0; wl_scan = False; return True
+        # The radio screens open only over the map: stacked on another screen (fleet,
+        # loot, an extra...) that screen would still read B/R/arrows/X beneath them.
+        if cmd in ("_radio_matrix", "_monitor_preview") and (
+                comp_screen or cluster_screen or loot_screen or prox_screen or wl_screen
+                or mesh_screen or mc_region_screen or scan_modal or pair_screen
+                or data_screen or msg_screen or et_screen or flash_screen
+                or cluster_drill or radio_screen or mon_screen):
+            bk.set_status("close the open screen first [ESC], then open %s"
+                          % ("Radio" if cmd == "_radio_matrix" else "Multi-Card Monitor"))
+            return True
         # radio matrix (which radio serves which WiFi function)
         if cmd == "_radio_matrix":
             bk.radio_detect_refresh(); radio_screen = True; radio_sel = 0; return True
+        # M1 multi-card monitor PLAN PREVIEW (read-only: inventory + plan, no listening)
+        if cmd == "_monitor_preview":
+            mon_cards = bk.monitor_cards(); mon_iw = bk.monitor_iw_ok()
+            mon_screen = True; mon_scroll = 0; return True
         # firmware flash board picker
         if cmd == "_flash_esp32":
             flash_screen = True; flash_sel = 0
@@ -1223,14 +1248,21 @@ def main():
                 scanning = False
                 running_keys.discard("wifi_scan"); running_keys.discard("wardriving")
                 running_keys.discard("ble_scan")   # one-shot BLE scan finished: drop its key
-                if pending_scan:
+                if pending_scan and (radio_screen or mon_screen):
+                    scan_ready = True                  # remembered: opened right after ESC
+                elif pending_scan:
                     scan_modal = pending_scan; scan_modal_scroll = 0
                     pending_scan = None; menu_open = False
+        if scan_ready and not (radio_screen or mon_screen):
+            scan_ready = False
+            if pending_scan:                           # even an empty result is shown
+                scan_modal = pending_scan; scan_modal_scroll = 0
+                pending_scan = None; menu_open = False
         # safety net for a firmware that never signals completion: open late, only if
         # results actually arrived (never an empty modal). Keep waiting past 14 s if
         # nothing is in yet (a slow scan still pops its modal when done); give up only
         # at a hard cap so a late completion isn't silently dropped.
-        if pending_scan and t - pending_scan_t > 14.0:
+        if pending_scan and t - pending_scan_t > 14.0 and not (radio_screen or mon_screen):
             _have = bool(bk.networks()) if pending_scan == "wifi" else bool(bk.ble_devices or bk.airtags)
             if _have:
                 scan_modal = pending_scan; scan_modal_scroll = 0; menu_open = False
@@ -1247,6 +1279,7 @@ def main():
                           or confirm_del is not None or dep_prompt is not None)
         if (not typing and not menu_open and not wl_screen and not flash_screen
                 and not mc_region_screen and not comp_screen and not scan_modal
+                and not radio_screen and not mon_screen       # modal: their own keys only
                 and not confirming):
             if is_key_pressed(KEY_G): field = not field
             if is_key_pressed(KEY_F): toggle_borderless_windowed()   # manual (dev/non-labwc)
@@ -1285,7 +1318,7 @@ def main():
             # pickers, and the LoRa Mesh chat (arrows scroll its backlog). While a map
             # cluster is selected/drilled the arrows navigate clusters.
             if (not loot_screen and not cluster_screen and not data_screen and not prox_screen
-                    and not radio_screen and not mesh_screen and not et_screen and not msg_screen
+                    and not radio_screen and not mon_screen and not mesh_screen and not et_screen and not msg_screen
                     and cluster_sel < 0 and not cluster_drill):
                 _ps = 12.0 / (9000.0 * max(0.0004, zoom))          # ~12 px/frame, in degrees (screen-constant)
                 if is_key_down(KEY_UP):    map_pan[0] += _ps
@@ -1294,8 +1327,11 @@ def main():
                 if is_key_down(KEY_RIGHT): map_pan[1] += _ps / max(0.2, _last_coslat)
                 map_pan[0] = max(-85.0, min(85.0, map_pan[0]))
                 map_pan[1] = max(-180.0, min(180.0, map_pan[1]))
-        if prox_screen and is_key_pressed(KEY_O): bk.prox_toggle()
-        if cluster_screen and not confirming:      # cluster fleet screen
+        # Radio / Multi-Card screens sit on top of whatever was open (e.g. the fleet
+        # screen, via Tab > SYSTEM): while they are up, nothing beneath reacts to keys.
+        _radio_top = radio_screen or mon_screen
+        if prox_screen and not _radio_top and is_key_pressed(KEY_O): bk.prox_toggle()
+        if cluster_screen and not confirming and not _radio_top:      # cluster fleet screen
             _fn = bk.cluster_nodes()
             if cluster_overlay == "release":        # confirm: release node / whole fleet
                 if is_key_pressed(KEY_R):
@@ -1331,12 +1367,12 @@ def main():
                     # it back to the brain's auto split.
                     if is_key_pressed(KEY_RIGHT): bk.cluster_cycle_band(_fn[fleet_sel].get("mac"), +1)
                     if is_key_pressed(KEY_LEFT):  bk.cluster_cycle_band(_fn[fleet_sel].get("mac"), -1)
-        if (loot_screen and not data_screen and is_key_pressed(KEY_D) and loot_detail is None
+        if (loot_screen and not data_screen and not _radio_top and is_key_pressed(KEY_D) and loot_detail is None
                 and loot_preview is None and not confirming):
             data_screen = True   # password history
         # Loot nav only runs when LOOT is the top view: Captured Data (data_screen)
         # sits above it, so its keys must not drive the hidden session list.
-        if loot_screen and not data_screen and not confirming:  # loot nav (3 levels)
+        if loot_screen and not data_screen and not confirming and not _radio_top:  # loot nav (3 levels)
             if loot_adsb is not None:                                 # ADS-B tracks map
                 _ids = sorted(loot_adsb["tracks"], key=lambda k: -len(loot_adsb["tracks"][k]["pts"]))
                 if _ids:
@@ -1392,7 +1428,8 @@ def main():
                         loot_detail = _slist[loot_log_sel]
                         loot_detail_files = bk.session_files(loot_detail["name"])
                         loot_detail_sel = 0; loot_detail_scroll = 0
-        if radio_screen and not confirm_quit:      # radio matrix keys
+        _esc_now = is_key_pressed(KEY_ESCAPE)      # this frame closes something: no other action
+        if radio_screen and not confirm_quit and not _esc_now:      # radio matrix keys
             _rr = bk.radio_rows()
             if _rr:
                 radio_sel = max(0, min(radio_sel, len(_rr) - 1))
@@ -1402,6 +1439,19 @@ def main():
                         or is_key_pressed(KEY_ENTER) or is_key_pressed(KEY_SPACE)):
                     bk.radio_cycle(_rr[radio_sel][0])
             if is_key_pressed(KEY_R): bk.radio_detect_refresh()
+        if mon_screen and not confirm_quit and not _esc_now:        # M1 monitor PLAN PREVIEW keys (read-only)
+            if is_key_pressed(KEY_B):              # cycle band 2.4 -> 5 -> both
+                _mb = (chplan.BAND_24, chplan.BAND_5, chplan.BAND_BOTH)
+                mon_band = _mb[(_mb.index(mon_band) + 1) % len(_mb)]
+            # arrows only: +/- are the global map zoom and would act twice here
+            if is_key_pressed(KEY_RIGHT):
+                mon_dwell = chplan.clamp_dwell(mon_dwell + 50)      # +50 ms dwell
+            if is_key_pressed(KEY_LEFT):
+                mon_dwell = chplan.clamp_dwell(mon_dwell - 50)      # -50 ms dwell
+            if is_key_pressed(KEY_DOWN): mon_scroll = min(max(0, len(mon_cards) - 1), mon_scroll + 1)
+            if is_key_pressed(KEY_UP):   mon_scroll = max(0, mon_scroll - 1)
+            if is_key_pressed(KEY_R):              # re-scan the card inventory
+                mon_cards = bk.monitor_cards(); mon_iw = bk.monitor_iw_ok(); mon_scroll = 0
         if wl_screen and not confirm_quit:         # whitelist editor keys
             wl_e = bk.wl_entries()
             if wl_scan:
@@ -1533,12 +1583,13 @@ def main():
                 if is_key_pressed(KEY_UP):   flash_sel = max(0, flash_sel - 1)
                 if is_key_pressed(KEY_ENTER) and 0 <= flash_sel < len(fboards):
                     bk.flash_start(fboards[flash_sel][0])
-        # Tab toggles the menu, but NOT over a text field, the flash dialog, or a
-        # confirmation — opening the menu under the flash progress let B cut USB power.
+        # Tab toggles the menu, but NOT over a text field, the flash dialog, a
+        # confirmation or the radio screens — opening the menu under them let B cut
+        # USB power and R reboot the ESP32 while their own B/R keys were meant.
         if (is_key_pressed(KEY_TAB) and not et_screen and not msg_screen and not data_screen
-                and not flash_screen and not confirming):
+                and not flash_screen and not radio_screen and not mon_screen and not confirming):
             menu_open = not menu_open
-        if cluster_drill and not confirm_quit and not menu_open:
+        if cluster_drill and not confirm_quit and not menu_open and not _radio_top:
             _dp = clusters[cluster_sel]["points"] if 0 <= cluster_sel < len(clusters) else []
             if is_key_pressed(KEY_DOWN): cluster_scroll = min(max(0, len(_dp) - 1), cluster_scroll + 1)
             if is_key_pressed(KEY_UP):   cluster_scroll = max(0, cluster_scroll - 1)
@@ -1587,6 +1638,8 @@ def main():
                 flash_screen = False
             elif radio_screen:
                 radio_screen = False
+            elif mon_screen:
+                mon_screen = False
             elif wl_screen:
                 if wl_scan: wl_scan = False
                 else: wl_screen = False
@@ -1665,7 +1718,7 @@ def main():
         items = TABS[tab][2]
 
         # Evil Twin: auto-open the network picker once a scan returns targets
-        if et_pending and bk.networks():
+        if et_pending and bk.networks() and not (radio_screen or mon_screen):   # waits for ESC
             et_pending = False; et_screen = "net"; et_sel = 0; et_selected = set()
             scanning = False; bk.set_status("pick target network(s)")
 
@@ -1811,7 +1864,8 @@ def main():
                           or loot_screen or prox_screen or wl_screen or flash_screen
                           or cluster_screen or pair_screen
                           or data_screen or mc_region_screen or comp_screen or cluster_drill
-                          or mesh_screen or confirm_restore or scan_modal or dep_prompt)
+                          or mesh_screen or confirm_restore or scan_modal or dep_prompt
+                          or radio_screen or mon_screen)
 
         HUD, STA, TRM = 64, 38, 168
         by0, by1 = HUD, H - STA - TRM
@@ -2018,7 +2072,7 @@ def main():
                 if d < bd:
                     bd, best = d, i
             return best
-        if no_overlay and clusters:
+        if no_overlay and clusters and not is_key_pressed(KEY_ESCAPE):   # ESC closed a screen this frame
             if is_key_pressed(KEY_C):
                 cluster_sel = -1 if cluster_sel >= 0 else nearest_cluster(0, 0, -1)
                 cluster_drill = False
@@ -2033,7 +2087,7 @@ def main():
                             cluster_sel = _nn
         # SPACE = hack the selected cluster (pwn its nodes)
         hack_tgt = -1
-        if no_overlay and clusters and is_key_down(KEY_SPACE):
+        if no_overlay and clusters and is_key_down(KEY_SPACE) and not is_key_pressed(KEY_ESCAPE):
             hack_tgt = cluster_sel if 0 <= cluster_sel < len(clusters) else nearest_cluster(0, 0, -1)
             if hack_tgt >= 0:
                 hack_prog = min(1.0, hack_prog + 1.0 / 42.0)
@@ -3799,7 +3853,161 @@ def main():
                 text(monoB, resolved.upper() or "NONE", 360 + 3 * 150 + 30, ry, 18, rc)
             text(mono, "[UP/DOWN] function   [LEFT/RIGHT/ENTER] change   [R] re-detect   [ESC] back",
                  40, H - 34, 16, TEAL)
-            
+
+        if mon_screen:
+            # M1 MULTI-CARD MONITOR PLAN PREVIEW - READ-ONLY. This screen never
+            # touches a radio, never starts a capture: it only shows the detected
+            # monitor-capable cards and the passive channel plan that WOULD be used.
+            draw_rectangle(0, 0, W, H, C(4, 7, 12, 255))
+            for gx in range(0, W, 64): draw_line(gx, 46, gx, H, C(53, 230, 255, 7))
+            draw_rectangle(0, 0, W, 46, C(9, 13, 20, 255)); draw_line(0, 46, W, 46, MAGENTA)
+            gtext(dispB, "MULTI-CARD MONITOR", 24, 10, 24, HI, 1)
+            text(mono, "// passive multi-card Wi-Fi scan plan",
+                 24 + tw(dispB, "MULTI-CARD MONITOR", 24, 1) + 16, 18, 16, DIM)
+            # experimental PREVIEW banner (unmissable: this starts nothing)
+            draw_rectangle(24, 56, W - 48, 30, C(255, 46, 136, 28))
+            draw_rectangle_lines_ex(Rectangle(24, 56, W - 48, 30), 1, MAGENTA)
+            draw_rectangle(24, 56, 4, 30, MAGENTA)
+            text(monoB, "PREVIEW - passive plan only, no listening yet (experimental)",
+                 40, 61, 18, MAGENTA)
+
+            _band_lbl = {chplan.BAND_24: "2.4 GHz", chplan.BAND_5: "5 GHz", chplan.BAND_BOTH: "2.4 + 5 GHz"}
+            plan = bk.monitor_plan(mon_cards, mon_band, mon_dwell)
+            # band + dwell controls row
+            text(mono, "BAND", 40, 104, 16, DIM)
+            _bx = 110
+            for _bk_val in (chplan.BAND_24, chplan.BAND_5, chplan.BAND_BOTH):
+                _on = (mon_band == _bk_val)
+                _lbl = {chplan.BAND_24: "2.4", chplan.BAND_5: "5", chplan.BAND_BOTH: "both"}[_bk_val]
+                _w = int(tw(monoB, _lbl, 18)) + 20
+                if _on:
+                    draw_rectangle(_bx - 6, 100, _w, 26, C(34, 211, 219, 40))
+                    draw_rectangle_lines_ex(Rectangle(_bx - 6, 100, _w, 26), 1, TEAL)
+                text(monoB, _lbl, _bx, 103, 18, TEAL if _on else DIM)
+                _bx += _w + 8
+            text(mono, "DWELL", _bx + 20, 104, 16, DIM)
+            text(monoB, "%d ms/ch" % plan["dwell_ms"], _bx + 90, 103, 18, ICE)
+
+            if not mon_iw:      # say so, but still list what was found (e.g. NO DRIVER cards)
+                text(monoB, "'iw' missing: card channels cannot be read - sudo apt install iw, then [R]",
+                     330, 133, 15, WARN)
+            if not mon_cards:
+                text(monoB, "no monitor-capable card detected", 40, 180, 22, WARN)
+                text(mono, "plug in a monitor-capable USB Wi-Fi card (MT7921AU / RTL8812AU)",
+                     40, 214, 18, DIM)
+                text(mono, "then press [R] to re-detect", 40, 240, 18, DIM)
+            else:
+                # column headers
+                _hy = 150
+                for _cx, _cl in ((60, "MODEL"), (300, "PHY / IFACE"), (500, "USB PORT"),
+                                 (650, "CLASS"), (812, "LINK"), (900, "CHANS"), (1040, "CYCLE")):
+                    text(mono, _cl, _cx, _hy, 15, C(120, 140, 160, 255))
+                draw_line(40, _hy + 22, W - 40, _hy + 22, EDGE)
+                _rows_fit = max(1, (H - 176 - (_hy + 36)) // 48)
+                mon_scroll = min(mon_scroll, max(0, len(mon_cards) - _rows_fit))
+                for i, c in enumerate(mon_cards[mon_scroll:mon_scroll + _rows_fit]):
+                    ry = _hy + 36 + i * 48
+                    _pc = plan["per_card"].get(c["phy"], {"channels": [], "cycle_ms": 0})
+                    _qual = c["qualified"]
+                    _ex = c.get("excluded", "")
+                    text(monoB, (c["model"] or "?")[:20], 60, ry, 19,
+                         DIM if _ex else (SUCCESS if _qual else WARN))
+                    if _qual and c.get("driver"):
+                        text(mono, c["driver"][:12], 60 + int(tw(monoB, (c["model"] or "?")[:20], 19)) + 10,
+                             ry + 3, 14, DIM)
+                    text(mono, "%s / %s" % (c["phy"], c["iface"]), 300, ry, 17, TXT)
+                    text(mono, (c["usb_port"] or "built-in")[:16], 500, ry, 17, DIM)
+                    _nodrv = str(c.get("phy", "")).startswith("usb:")      # plugged in, no driver
+                    text(monoB, "NO DRIVER" if _nodrv else ("SUPPORTED" if _qual else "candidate"),
+                         650, ry, 15, DANGER if _nodrv else (SUCCESS if _qual else WARN))
+                    text(monoB, "UP" if c["up"] else "DOWN", 812, ry, 16,
+                         SUCCESS if c["up"] else DIM)
+                    text(monoB, "%d" % len(_pc["channels"]), 900, ry, 18, TEAL)
+                    text(mono, "%d ms" % _pc["cycle_ms"], 1040, ry, 17, ICE)
+                    # second line: the channels this card would hop, or why it is left out
+                    if _ex:
+                        _xl = "NOT USED: " + _ex
+                        _xs = 14
+                        while _xs > 10 and tw(mono, _xl, _xs) > W - 100:   # keep the hint whole
+                            _xs -= 1
+                        text(mono, _xl, 60, ry + 22, _xs, WARN)
+                    else:
+                        _cl = chplan.ranges(_pc["channels"]) or "-"
+                        _bands = {chplan.BAND_24: (1,), chplan.BAND_5: (2,)}.get(mon_band, (1, 2))
+                        _fl = [ch for ch in c["channels"] if ch["band"] in _bands]   # chosen band only
+                        _ff = ""
+                        for _nm, _key in (("DFS", "dfs"), ("no-IR", "no_ir"), ("off", "disabled")):
+                            _r = chplan.ranges([ch["number"] for ch in _fl if ch[_key]])
+                            if _r:
+                                _ff += "   %s %s" % (_nm, _r)
+                        _line = "ch " + _cl + _ff
+                        _fs = 14
+                        while _fs > 10 and tw(mono, _line, _fs) > W - 120:   # shrink to fit, then cut
+                            _fs -= 1
+                        while len(_line) > 10 and tw(mono, _line, _fs) > W - 120:
+                            _line = _line[:-6] + "..."
+                        text(mono, _line, 60, ry + 22, _fs, DIM)
+                if len(mon_cards) > _rows_fit:
+                    text(mono, "cards %d-%d of %d   [UP/DOWN] scroll" % (
+                        mon_scroll + 1, min(len(mon_cards), mon_scroll + _rows_fit), len(mon_cards)),
+                         60, _hy + 36 + _rows_fit * 48, 14, DIM)
+
+                # channel usable/DFS/disabled tally for the chosen band (unique numbers)
+                _uniq = {}                                 # channel -> merged flags (order-independent)
+                for c in mon_cards:
+                    if c.get("excluded"):                  # e.g. the card carrying internet
+                        continue
+                    for ch in c["channels"]:
+                        _mb = ch["band"]
+                        if ((mon_band == chplan.BAND_24 and _mb == 1)
+                                or (mon_band == chplan.BAND_5 and _mb == 2)
+                                or (mon_band == chplan.BAND_BOTH and _mb in (1, 2))):
+                            _u = _uniq.setdefault(ch["number"], {"usable": False, "dfs": False, "off": True})
+                            _u["usable"] |= ch["usable"]; _u["dfs"] |= ch["dfs"]
+                            _u["off"] &= ch["disabled"]
+                _n_use = sum(1 for ch in _uniq.values() if ch["usable"])
+                _n_dfs = sum(1 for ch in _uniq.values() if ch["dfs"] and ch["usable"])
+                _n_dis = sum(1 for ch in _uniq.values() if ch["off"])
+
+                # totals panel
+                _ty = H - 176
+                draw_rectangle(24, _ty, W - 48, 118, C(9, 13, 20, 235))
+                draw_rectangle_lines_ex(Rectangle(24, _ty, W - 48, 118), 1, EDGE)
+                text(mono, "PLAN TOTAL (%s)" % _band_lbl.get(mon_band, "?"), 44, _ty + 10, 16, TEAL)
+                _cov = plan["coverage_pct"]
+                text(monoB, "COVERAGE", 44, _ty + 38, 16, DIM)
+                text(dispB, "%d%%" % _cov, 180, _ty + 30, 28,
+                     SUCCESS if _cov >= 100 else (WARN if _cov >= 50 else DANGER))
+                text(monoB, "FULL CYCLE (worst card)", 320, _ty + 38, 16, DIM)
+                _mc = plan["max_cycle_ms"]
+                text(dispB, "%d ms" % _mc, 620, _ty + 30, 28, ICE)
+                text(mono, "(%.1f s)" % (_mc / 1000.0), 760, _ty + 40, 16, DIM)
+                text(mono, "more cards = shorter cycle", 900, _ty + 40, 15, DIM)
+                text(monoB, "CHANNELS", 44, _ty + 82, 16, DIM)
+                text(mono, "%d usable" % _n_use, 180, _ty + 82, 18, SUCCESS)
+                text(mono, "%d DFS" % _n_dfs, 340, _ty + 82, 18, WARN)
+                text(mono, "%d disabled" % _n_dis, 460, _ty + 82, 18, DANGER)
+                _un = plan["unassignable"]
+                if _un:
+                    _ut = ("NOT COVERED %d: " % len(_un)) + chplan.ranges(_un)
+                    _ln, _cur = [], ""
+                    _avail = (W - 24 - 20) - 640           # panel right edge minus the text's x
+                    for _part in _ut.split(","):          # wrap at commas by MEASURED width
+                        _cand = _part if not _cur else _cur + "," + _part
+                        if tw(mono, _cand + ",", 15) > _avail and _cur:
+                            _ln.append(_cur + ","); _cur = _part
+                        else:
+                            _cur = _cand
+                    _ln.append(_cur)
+                    for _li, _lt in enumerate(_ln[:3]):
+                        text(mono, _lt, 640, _ty + 62 + _li * 18, 15, DANGER)
+                    if len(_ln) > 3:
+                        text(mono, "... %d more lines - narrow the band [B]" % (len(_ln) - 3),
+                             640, _ty + 62 + 3 * 18, 13, DANGER)
+
+            text(mono, "[B] band   [LEFT/RIGHT] dwell +-50ms   [UP/DOWN] cards   [R] re-detect   [ESC] back   // READ-ONLY",
+                 40, H - 34, 16, MAGENTA)
+
         if wl_screen:
             draw_rectangle(0, 0, W, H, C(4, 7, 12, 255))
             for gx in range(0, W, 64): draw_line(gx, 46, gx, H, C(53, 230, 255, 7))
@@ -4487,7 +4695,7 @@ def main():
                 menu_open or loot_screen or data_screen or msg_screen or comp_screen
                 or flash_screen or wl_screen or cluster_screen or scan_modal
                 or prox_screen or mc_region_screen or mesh_screen or et_screen
-                or confirming or pair_screen or radio_screen or cluster_drill):
+                or confirming or pair_screen or radio_screen or mon_screen or cluster_drill):
             _hm = bk.sdr_mode().lower()
             if "keyhunt" in _hm:
                 _draw_hunt_panel(True)

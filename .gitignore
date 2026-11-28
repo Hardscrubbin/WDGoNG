@@ -20,6 +20,10 @@ plugins/.wardrive_state.json
 plugins/.wardrive_uploaded.json
 # NG portal-sync state (per-device, tracks which loot sessions were uploaded)
 .portal_sync_state.json
+# per-install player state: WiGLE upload tracker, LoRa mesh region/preset/name
+.wigle_sync_state.json
+.watchdogs_mesh.json
+*.pre-restore
 # OS junk
 .DS_Store
 Thumbs.db
