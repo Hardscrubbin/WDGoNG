@@ -75,6 +75,53 @@ _BLE_SUMMARY_RE = _re.compile(
 # LoRa mesh settings (stack + per-stack region/preset/name), one per install folder.
 MESH_SETTINGS_NAME = ".watchdogs_mesh.json"
 
+# Restore limits, checked BEFORE anything is written: entries, path depth, and room
+# left on the disk after the archive's declared sizes (tar writes exactly those).
+RESTORE_MAX_MEMBERS = 200000
+RESTORE_MAX_DEPTH = 16
+RESTORE_KEEP_FREE = 256 * 1024 * 1024
+# secrets.conf keys that only make sense together with the server they belong to
+_API_SERVER_KEYS = ("WARDRIVE_API_URL", "WARDRIVE_API_KEY")
+
+
+def _conf_value(text: str, key: str) -> str:
+    """Value of an uncommented KEY=VALUE line (the last one wins, as the readers do)."""
+    val = ""
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, _, v = line.partition("=")
+            if k.strip() == key:
+                val = v.strip()
+    return val
+
+
+def _guard_restored_api_server(restored: str, current: str, default_url: str):
+    """-> (text, host). A restored secrets.conf that points WDGWars uploads (with
+    their GPS positions and the key) at a different server than this install uses
+    comes back with that server and its key switched off (commented out); host is
+    that server for the warning. The official server, or the one this install
+    already uses -> (restored, "")."""
+    from urllib.parse import urlsplit
+    def eff(text):
+        return (_conf_value(text, "WARDRIVE_API_URL") or default_url).strip().rstrip("/").lower()
+    if eff(restored) in (eff(current), default_url.strip().rstrip("/").lower()):
+        return restored, ""
+    try:
+        host = urlsplit(_conf_value(restored, "WARDRIVE_API_URL")).hostname or ""
+    except ValueError:
+        host = ""
+    host = host or "another server"           # hostname only: never a user:password@ part
+    out = ["# Restore switched off the two WARDRIVE_API_* lines below: the backup sent",
+           "# WDGWars uploads (GPS positions + key) to %s. If that server is yours," % host,
+           "# remove the '# ' in front of both lines and restart the game."]
+    for line in restored.splitlines():
+        k = line.strip().partition("=")[0].strip()
+        if not line.strip().startswith("#") and "=" in line and k in _API_SERVER_KEYS:
+            line = "# %s=%s" % (k, line.partition("=")[2].strip())   # the form the game's hint reads
+        out.append(line)
+    return "\n".join(out) + "\n", host
+
 REPO = _locate_repo()
 HAVE_BACKEND = False
 IMPORT_ERROR = ""
@@ -5007,7 +5054,8 @@ class Backend:
         the live loot/ and secrets.conf are touched, so a truncated or hostile
         backup can never delete or overwrite good data. The previous data is kept as
         *.pre-restore until success. The in-memory loot manager is frozen + detached
-        first so its db can't be written over the restored files during the restart."""
+        first so its db can't be written over the restored files during the restart.
+        Every piece is reported: restored, or not restored and why."""
         if self._backup_busy:
             return
         self._backup_busy = True
@@ -5016,6 +5064,8 @@ class Backend:
             restored = False
             tmpdir = None
             froze = False
+            stranded = False
+            done, failed, notes = [], [], []
             try:
                 home = self._user_home()
                 cands = sorted(glob.glob(os.path.join(home, "wdgo-backup-*.tar.gz")))
@@ -5023,7 +5073,12 @@ class Backend:
                     self._term("[DATA] no backup found (%s/wdgo-backup-*.tar.gz)" % home, "warn")
                     return
                 src = cands[-1]
+                if os.path.islink(src) or not os.path.isfile(src):
+                    raise ValueError("%s is not a regular file" % os.path.basename(src))
                 self._term("[DATA] restoring %s ..." % os.path.basename(src), "tx")
+
+                class _Stranded(Exception):
+                    """A swap failed AND its undo failed: the old data sits at *.pre-restore."""
 
                 def _clear_undo(bak, is_dir):
                     """Remove the previous *.pre-restore. A link is unlinked, never
@@ -5042,8 +5097,21 @@ class Backend:
 
                 # 1) Extract into a PRIVATE temp dir, member by member, validated.
                 tmpdir = tempfile.mkdtemp(prefix=".wdgo-restore-", dir=self._app_dir)
+                room = shutil.disk_usage(tmpdir).free - RESTORE_KEEP_FREE
+                total = count = 0
                 with tarfile.open(src, "r:gz") as tar:
-                    for m in tar.getmembers():
+                    for m in tar:                    # streamed; limits hit before writing
+                        count += 1
+                        if m.issparse() or m.size < 0 or (m.isdir() and m.size):
+                            raise ValueError("unsupported archive entry: %r" % (m.name[:120],))
+                        total += m.size if m.isreg() else 0
+                        if count > RESTORE_MAX_MEMBERS:
+                            raise ValueError("backup has more than %d entries" % RESTORE_MAX_MEMBERS)
+                        if len([p for p in (m.name or "").split("/") if p]) > RESTORE_MAX_DEPTH:
+                            raise ValueError("entry nested too deep: %r" % (m.name[:120],))
+                        if total > room:
+                            raise ValueError("not enough free disk space for this backup "
+                                             "(needs %.0f MB more)" % ((total - room) / 1e6))
                         if not self._safe_backup_member(m):
                             raise ValueError("unsafe archive entry: %r" % (m.name,))
                         # set_attrs=False: don't let the archive dictate mode/owner
@@ -5054,27 +5122,74 @@ class Backend:
                 new_mesh = os.path.join(tmpdir, MESH_SETTINGS_NAME)
                 if not (os.path.isdir(new_loot) or os.path.isfile(new_secrets)):
                     raise ValueError("backup has no loot/ or secrets.conf")
+                loot_dir = os.path.join(self._app_dir, "loot")
+                sec_file = os.path.join(self._app_dir, "secrets.conf")
+                # Check the small files now, so a bad one is reported, not swapped in.
+                if os.path.isfile(new_mesh):
+                    try:
+                        with open(new_mesh, encoding="utf-8") as f:
+                            if not isinstance(json.load(f), dict):
+                                raise ValueError("not a settings object")
+                    except Exception as exc:
+                        failed.append("mesh settings (%s)" % exc)
+                        os.remove(new_mesh)
+                if os.path.isfile(new_secrets):
+                    try:
+                        with open(new_secrets, encoding="utf-8") as f:
+                            text = f.read()
+                        cur = ""
+                        if os.path.isfile(sec_file):
+                            with open(sec_file, encoding="utf-8", errors="replace") as f:
+                                cur = f.read()
+                        try:
+                            from portal_sync import DEFAULT_API_URL
+                        except ImportError:
+                            from wdgong_ui.portal_sync import DEFAULT_API_URL
+                        text2, host = _guard_restored_api_server(text, cur, DEFAULT_API_URL)
+                        if host:
+                            with open(new_secrets, "w", encoding="utf-8") as f:
+                                f.write(text2)
+                            notes.append("the backup's WDGWars server %s is switched off in "
+                                         "secrets.conf - see the note at its top" % host)
+                    except Exception as exc:
+                        failed.append("secrets.conf (%s)" % exc)
+                        os.remove(new_secrets)
+                if not (os.path.isdir(new_loot) or os.path.isfile(new_secrets)
+                        or os.path.isfile(new_mesh)):
+                    raise ValueError("nothing usable in the backup: " + "; ".join(failed))
                 if os.path.isdir(new_loot):
+                    if not os.path.lexists(loot_dir) and os.path.isdir(loot_dir + ".pre-restore"):
+                        # an earlier restore failed half-way: that undo copy is now the
+                        # ONLY copy of the old loot, never clear it
+                        raise ValueError("loot/ is missing but loot.pre-restore exists - an earlier "
+                                         "restore failed; rename loot.pre-restore back to loot first")
                     # Clear the previous undo copy NOW, while the live session still
                     # runs: if that fails, nothing has been stopped or touched yet.
-                    _clear_undo(os.path.join(self._app_dir, "loot") + ".pre-restore", True)
+                    _clear_undo(loot_dir + ".pre-restore", True)
 
-                # 2) Freeze loot production + detach the live manager so neither the
-                #    periodic save nor the restart teardown can write its stale db
-                #    over the data we are about to restore.
-                self._loot_frozen = True
-                froze = True
-                old_mgr = self.loot
-                self.loot = None
-                if old_mgr is not None:
-                    try: old_mgr.close()     # its final write lands in the pre-restore undo
-                    except Exception: pass
+                    # 2) Freeze loot production + detach the live manager so neither
+                    #    the periodic save nor the restart teardown can write its stale
+                    #    db over the data we are about to restore. Only when loot/ is
+                    #    replaced: a settings-only backup leaves the session running.
+                    self._loot_frozen = True
+                    froze = True
+                    old_mgr = self.loot
+                    self.loot = None
+                    if old_mgr is not None:
+                        try: old_mgr.close()     # its final write lands in the pre-restore undo
+                        except Exception: pass
 
                 # 3) Swap in, each piece with its own rollback. Validation already
                 #    passed, so this is the only step that mutates live data.
                 def _swap_in(src_path, dst_path, is_dir):
                     bak = dst_path + ".pre-restore"
                     if not is_dir:
+                        if (not os.path.lexists(dst_path) and os.path.lexists(bak)
+                                and not os.path.islink(bak)):
+                            # an earlier restore failed half-way: the undo copy is the
+                            # only copy left, never clear it
+                            raise ValueError("%s is missing but %s exists - rename it back first"
+                                             % (os.path.basename(dst_path), os.path.basename(bak)))
                         _clear_undo(bak, False)      # loot/'s was cleared before the freeze
                     had = os.path.lexists(dst_path)
                     if had:
@@ -5085,50 +5200,71 @@ class Backend:
                         else:
                             shutil.move(dst_path, bak)
                     try:
+                        # The archive was extracted with the process umask: make it
+                        # private (secrets.conf 0600, the loot tree 0700) BEFORE it
+                        # is published under its real name.
+                        os.chmod(src_path, 0o700 if is_dir else 0o600)
                         shutil.move(src_path, dst_path)
-                        # The archive was extracted with the process umask, so force
-                        # private perms: secrets.conf 0600, the loot tree 0700.
-                        try:
-                            os.chmod(dst_path, 0o700 if is_dir else 0o600)
-                        except OSError:
-                            pass
-                    except Exception:
+                    except Exception as exc:
                         if had:                      # restore the original on failure
-                            if os.path.lexists(dst_path):
-                                (shutil.rmtree(dst_path, ignore_errors=True)
-                                 if is_dir else os.remove(dst_path))
-                            shutil.move(bak, dst_path)
+                            try:
+                                if os.path.lexists(dst_path):
+                                    (shutil.rmtree(dst_path) if is_dir and not os.path.islink(dst_path)
+                                     else os.remove(dst_path))
+                                os.rename(bak, dst_path)
+                            except Exception as exc2:
+                                raise _Stranded("%s, and putting the old one back failed (%s): it "
+                                                "is safe in %s - rename it back to %s"
+                                                % (exc, exc2, bak, dst_path))
                         raise
 
-                loot_dir = os.path.join(self._app_dir, "loot")
-                sec_file = os.path.join(self._app_dir, "secrets.conf")
                 if os.path.isdir(new_loot):
-                    _swap_in(new_loot, loot_dir, True)
-                restored = True                      # loot (or secrets-only) is now in place
-                if os.path.isfile(new_secrets):
-                    try:
-                        _swap_in(new_secrets, sec_file, False)
-                    except Exception as exc:
-                        self._term("[DATA] secrets.conf not restored: %s" % exc, "warn")
-                if os.path.isfile(new_mesh):
-                    try:
-                        with open(new_mesh, encoding="utf-8") as f:
-                            if not isinstance(json.load(f), dict):
-                                raise ValueError("not a settings object")
-                        _swap_in(new_mesh, str(self._mesh_path()), False)
-                    except Exception as exc:
-                        self._term("[DATA] mesh settings not restored: %s" % exc, "warn")
-                self._term("[DATA] restored (previous data kept at *.pre-restore) - restarting...", "ok")
+                    _swap_in(new_loot, loot_dir, True)   # raises -> nothing restored
+                    done.append("loot")
+                for label, new, dst in (("secrets.conf", new_secrets, sec_file),
+                                        ("mesh settings", new_mesh, str(self._mesh_path()))):
+                    if os.path.isfile(new):
+                        try:
+                            _swap_in(new, dst, False)
+                            done.append(label)
+                        except _Stranded as exc:
+                            stranded = True
+                            failed.append("%s FAILED (%s)" % (label, exc))
+                        except Exception as exc:
+                            failed.append("%s (%s)" % (label, exc))
+                restored = bool(done)
+                if not restored and not stranded:
+                    raise ValueError("; ".join(failed) or "nothing was restored")
+                if "secrets.conf" in done:
+                    for note in notes:
+                        self._term("[DATA] " + note, "warn")
+                if stranded:
+                    raise _Stranded("restored %s, but %s" % (", ".join(done) or "nothing",
+                                                             "; ".join(failed)))
+                if failed:
+                    self._term("[DATA] restored %s - NOT restored: %s (previous data kept at "
+                               "*.pre-restore) - restarting..." % (", ".join(done), "; ".join(failed)),
+                               "warn")
+                else:
+                    self._term("[DATA] restored %s (previous data kept at *.pre-restore) - "
+                               "restarting..." % ", ".join(done), "ok")
             except Exception as exc:
-                self._term("[DATA] restore failed - data left unchanged: %s" % exc, "warn")
-                if froze and not restored:
-                    self._loot_frozen = False        # recover: nothing was swapped
+                if type(exc).__name__ == "_Stranded":
+                    stranded = True
+                    self._term("[DATA] restore FAILED: %s. Do that before starting the game "
+                               "again." % exc, "warn")
+                else:
+                    self._term("[DATA] restore failed - data left unchanged: %s" % exc, "warn")
+                if froze and not restored and not stranded:
+                    # nothing was swapped, but the live loot manager is already closed:
+                    # relaunch so the session picks the (unchanged) loot up again
+                    self._term("[DATA] restarting to resume the session...", "warn")
             finally:
                 if tmpdir and os.path.isdir(tmpdir):
                     shutil.rmtree(tmpdir, ignore_errors=True)
                 self._backup_busy = False
-                if restored:
-                    self._game_restart = True        # UI re-execs with the restored data
+                if (restored or froze) and not stranded:
+                    self._game_restart = True        # UI re-execs (restored data / resume)
         self._thread(run, "restore")
 
     # ---- Flipper ----
