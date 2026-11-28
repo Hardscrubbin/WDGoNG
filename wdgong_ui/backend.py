@@ -3385,9 +3385,14 @@ class Backend:
             p = self._mesh_path()
             if p.is_file():
                 data = json.loads(p.read_text()) or {}
-                for k in self._mesh:
-                    if k in data:
-                        self._mesh[k] = data[k]
+                if not isinstance(data, dict):
+                    data = {}
+                for k, default in list(self._mesh.items()):
+                    v = data.get(k)
+                    # same type as the default (str / bool): since #14 the file can
+                    # also come from a restored backup
+                    if type(v) is type(default):
+                        self._mesh[k] = v
         except Exception:
             pass
         self._mc_region = self._mesh.get("mc_region") or getattr(self, "_mc_region", None)
@@ -4953,7 +4958,8 @@ class Backend:
                                 tar.add(loot, arcname="loot")
                             if os.path.isfile(secrets):
                                 tar.add(secrets, arcname="secrets.conf")
-                            if os.path.isfile(mesh):
+                            # a link would be refused on restore and fail the whole restore
+                            if os.path.isfile(mesh) and not os.path.islink(mesh):
                                 tar.add(mesh, arcname=MESH_SETTINGS_NAME)
                     os.replace(tmp, final)    # atomic publish after the archive is closed
                     tmp = None
@@ -5019,6 +5025,21 @@ class Backend:
                 src = cands[-1]
                 self._term("[DATA] restoring %s ..." % os.path.basename(src), "tx")
 
+                def _clear_undo(bak, is_dir):
+                    """Remove the previous *.pre-restore. A link is unlinked, never
+                    followed; only the loot/ undo copy may be a tree to delete, and it
+                    must really go (else move() would nest the old loot inside it)."""
+                    if os.path.islink(bak):
+                        os.remove(bak)
+                    elif not os.path.lexists(bak):
+                        return
+                    elif is_dir:
+                        if not os.path.isdir(bak):
+                            raise ValueError("unexpected file at %s - remove it first" % bak)
+                        shutil.rmtree(bak)
+                    else:
+                        os.remove(bak)               # a file; a dir here raises, as before
+
                 # 1) Extract into a PRIVATE temp dir, member by member, validated.
                 tmpdir = tempfile.mkdtemp(prefix=".wdgo-restore-", dir=self._app_dir)
                 with tarfile.open(src, "r:gz") as tar:
@@ -5033,6 +5054,10 @@ class Backend:
                 new_mesh = os.path.join(tmpdir, MESH_SETTINGS_NAME)
                 if not (os.path.isdir(new_loot) or os.path.isfile(new_secrets)):
                     raise ValueError("backup has no loot/ or secrets.conf")
+                if os.path.isdir(new_loot):
+                    # Clear the previous undo copy NOW, while the live session still
+                    # runs: if that fails, nothing has been stopped or touched yet.
+                    _clear_undo(os.path.join(self._app_dir, "loot") + ".pre-restore", True)
 
                 # 2) Freeze loot production + detach the live manager so neither the
                 #    periodic save nor the restart teardown can write its stale db
@@ -5049,13 +5074,16 @@ class Backend:
                 #    passed, so this is the only step that mutates live data.
                 def _swap_in(src_path, dst_path, is_dir):
                     bak = dst_path + ".pre-restore"
-                    if is_dir:
-                        shutil.rmtree(bak, ignore_errors=True)
-                    elif os.path.lexists(bak):
-                        os.remove(bak)
+                    if not is_dir:
+                        _clear_undo(bak, False)      # loot/'s was cleared before the freeze
                     had = os.path.lexists(dst_path)
                     if had:
-                        shutil.move(dst_path, bak)   # keep old data as undo
+                        # keep old data as undo; os.rename has an exact target (it fails
+                        # instead of nesting the old loot inside a reappeared copy)
+                        if is_dir:
+                            os.rename(dst_path, bak)
+                        else:
+                            shutil.move(dst_path, bak)
                     try:
                         shutil.move(src_path, dst_path)
                         # The archive was extracted with the process umask, so force
