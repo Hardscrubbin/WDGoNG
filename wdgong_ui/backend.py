@@ -1177,6 +1177,10 @@ class Backend:
         # else — a quit right after an XP gain must not lose it (the periodic
         # save only runs every 5s). save_xp is atomic (tmp + fsync + rename).
         self._stopping = True
+        # a LoRa rail write already in flight finishes now, BEFORE the quit: from
+        # here on only the quit path may write the rail (see _aio_lora)
+        with Backend._LORA_RAIL_LOCK:
+            pass
         try:
             self._save_xp()
         except Exception:
@@ -1207,13 +1211,27 @@ class Backend:
                 self.stop_attacks()       # halt host + ESP attacks/scans first
             except Exception:
                 pass
+            # A LoRa stack switch (e.g. the launch auto-resume) may still be running:
+            # wait for it (it cannot power the rail any more, _stopping is set) so it
+            # does not race the rail target below; a wedged one is not waited forever.
+            held = False
+            end = time.time() + 20.0
+            while time.time() < end:
+                if self._claim_mesh_op():
+                    held = True
+                    break
+                time.sleep(0.1)
+            self._stop_own_mesh()     # 'restore' = as before launch: no game-run stack
             try:
                 if modules == "off":
                     self._set_modules({"gps": False, "lora": False, "sdr": False})
                 elif self._entry_rails:
-                    self._set_modules(self._entry_rails)
+                    self._set_modules(self._entry_rails, force=True)   # quit restore may power ON
             except Exception:
                 pass
+            finally:
+                if held:
+                    self._mesh_switching = False
         # 'leave' -> leave all hardware exactly as it is (OS closes our fds on exit)
         try:
             if self.loot:
@@ -1221,7 +1239,31 @@ class Backend:
         except Exception:
             pass
 
-    def _set_modules(self, targets: dict) -> None:
+    @staticmethod
+    def _mt_ours_alive(mt) -> bool:
+        """Our Meshtastic needs stopping: connected, OR a daemon the game started
+        is still around although the API link dropped (running=False) - else it
+        would be mistaken for an outside meshtasticd and keep the rail powered."""
+        return bool(mt is not None and (getattr(mt, "running", False)
+                                         or getattr(mt, "owns_daemon", False)))
+
+    def _stop_own_mesh(self) -> None:
+        """Quit: stop the LoRa mesh stacks the GAME runs (our meshtasticd, MeshCore).
+        A daemon the game did not start is left alone (mt.stop() only ends ours)."""
+        try:
+            mt = self._mgrs.get("meshtastic")
+            if self._mt_ours_alive(mt):
+                mt.stop()
+        except Exception:
+            pass
+        try:
+            lora = self._mgrs.get("lora")
+            if lora and getattr(lora, "running", False):
+                lora.stop()
+        except Exception:
+            pass
+
+    def _set_modules(self, targets: dict, force: bool = False) -> None:
         """Drive each AIO module to an on/off target. Turning a module OFF also
         stops its software; turning it ON only powers the rail (no stack is
         auto-started on the way out). USB is deliberately never touched — the
@@ -1232,20 +1274,34 @@ class Backend:
             if not isinstance(want, bool):
                 continue
             try:
-                self._apply_rail_target(feat, want)
+                self._apply_rail_target(feat, want, force=force, by_quit=True)
             except Exception:
                 pass
 
-    def _apply_rail_target(self, feat: str, on: bool) -> None:
+    def _apply_rail_target(self, feat: str, on: bool, force: bool = False,
+                           by_quit: bool = False) -> None:
+        """Drive one AIO module to on/off. `by_quit` = called by close(); once the
+        game is quitting only that call may still switch the LoRa rail, so a late
+        SYSTEM > LoRa worker cannot undo the quit's off / restore."""
         aio = self._mgr("aio")
         _have_aio = bool(aio and aio.is_installed())
         if feat == "lora":
             if on:
-                self._aio_lora(True)
+                self._aio_lora(True, force=force)   # only quit 'restore' may power it while quitting
             else:
+                mt = self._mgrs.get("meshtastic")
+                if getattr(self, "_stopping", False) and not by_quit:
+                    return                       # quitting: the quit path owns the rail
+                if (mt is not None and getattr(mt, "running", False)
+                        and not getattr(mt, "owns_daemon", False)
+                        and not by_quit):
+                    # chatting through a meshtasticd the game did not start: its
+                    # power is not ours to cut - refuse BEFORE disconnecting the chat
+                    self._report_radio_held(self._meshtasticd_holder() or "an outside meshtasticd",
+                                            "[LoRa]")
+                    return
                 try:
-                    mt = self._mgrs.get("meshtastic")
-                    if mt and getattr(mt, "running", False):
+                    if self._mt_ours_alive(mt):
                         mt.stop()                # stops OUR daemon only
                 except Exception:
                     pass
@@ -1255,7 +1311,11 @@ class Backend:
                     return
                 if not self._release_lora_spi():  # MeshCore still running: keep the rail
                     return
-                self._aio_lora(False)
+                holder = self._meshtasticd_holder()   # again: one may have started meanwhile
+                if holder:
+                    self._report_radio_held(holder, "[LoRa]")
+                    return
+                self._aio_lora(False, force=by_quit)   # refused for non-quit callers once quitting
         elif feat == "sdr":
             if on:
                 self._aio_sdr(True)
@@ -2799,17 +2859,27 @@ class Backend:
     def _lora_region(self) -> str:
         return getattr(self, "_mc_region", None) or os.environ.get("WDG_MC_REGION", "eu_uk_default")
 
-    def _aio_lora(self, on: bool) -> None:
-        """Power the AIO v2 LoRa rail on/off — REQUIRED before SX1262 init."""
+    _LORA_RAIL_LOCK = threading.Lock()     # one LoRa rail write at a time
+
+    def _aio_lora(self, on: bool, force: bool = False) -> None:
+        """Power the AIO v2 LoRa rail on/off — REQUIRED before SX1262 init.
+        The ONE place every LoRa rail write goes through. Writes are serialized,
+        and once the game is quitting (close() set _stopping) ANY write - on or
+        off - is refused unless the quit path itself makes it (force=True): a
+        background stack switch or its cleanup can then never undo the quit's
+        off / restore / leave. Checked under the lock, at the moment of writing."""
         aio = self._mgr("aio")
         try:
-            if aio and aio.is_installed():
-                if aio.toggle("lora", on) is not False:
-                    self._lora_rail = bool(on)      # every rail switch passes here
-                else:
-                    self._term("[LoRa] AIO did not confirm the switch", "warn")
-                if on:
-                    time.sleep(0.4)
+            with Backend._LORA_RAIL_LOCK:
+                if getattr(self, "_stopping", False) and not force:
+                    return
+                if aio and aio.is_installed():
+                    if aio.toggle("lora", on) is not False:
+                        self._lora_rail = bool(on)      # every rail switch passes here
+                    else:
+                        self._term("[LoRa] AIO did not confirm the switch", "warn")
+            if on and aio and aio.is_installed():
+                time.sleep(0.4)                         # SX1262 power-up, outside the lock
         except Exception as exc:
             self._term(f"[LoRa] AIO toggle: {exc}", "warn")
 
@@ -3306,7 +3376,11 @@ class Backend:
 
     def _cut_lora_rail(self, tag: str = "[LoRa]") -> bool:
         """Power the LoRa rail down unless an outside meshtasticd still uses the
-        SX1262 (cutting it would crash that daemon's radio)."""
+        SX1262 (cutting it would crash that daemon's radio). Used by stack-switch
+        workers to clean up; once the game is quitting the quit path alone sets the
+        rail (off or restored), so a late worker's cleanup must not undo that."""
+        if getattr(self, "_stopping", False):
+            return False
         holder = self._meshtasticd_holder()
         if holder:
             self._report_radio_held(holder, tag)
@@ -3367,6 +3441,8 @@ class Backend:
         return True
 
     def _start_mesh(self, stack: str) -> None:
+        if getattr(self, "_stopping", False):
+            return                                       # quitting: the quit path owns the radio
         try:
             mt = self._mgrs.get("meshtastic")
             if stack != "meshtastic":
@@ -3379,7 +3455,7 @@ class Backend:
                     if holder:
                         self._report_radio_held(holder)
                         return
-                if mt is not None and getattr(mt, "running", False):
+                if self._mt_ours_alive(mt):
                     mt.stop()                            # stops OUR daemon only
                 holder = self._meshtasticd_holder()      # also when our client was idle
                 if holder:
@@ -3390,10 +3466,19 @@ class Backend:
                 if not self._release_lora_spi():
                     self._publish_live_stack()
                     return
-                self._aio_lora(False)                    # holder checked above
+                _late = self._meshtasticd_holder()       # re-check right before the cut
+                if _late or getattr(self, "_stopping", False):
+                    if _late:
+                        self._report_radio_held(_late, "[MESH]")
+                    self._publish_live_stack()
+                    return
+                self._aio_lora(False)
                 self._mesh["stack"] = ""
                 self._save_mesh_settings()
                 self._term("[MESH] radio off", "warn")
+                return
+            if getattr(self, "_stopping", False):        # quitting: start nothing new
+                self._publish_live_stack()
                 return
             if stack == "meshtastic":
                 if not self._release_lora_spi(release_gpio=True):  # SPI + GPIO for meshtasticd
@@ -3401,6 +3486,9 @@ class Backend:
                     return
                 time.sleep(0.8)
             self._aio_lora(True)                         # power the SX1262 rail
+            if getattr(self, "_stopping", False):        # quit began meanwhile
+                self._publish_live_stack()
+                return
             if stack == "meshcore":
                 lora = self._mgr("lora")
                 if lora and not getattr(lora, "running", False):
@@ -3450,6 +3538,8 @@ class Backend:
           - rail off -> nothing happens at all.
         Never powers the rail on itself. One radio: one stack (Ctrl+T flips)."""
         try:
+            if getattr(self, "_stopping", False):
+                return                                   # the game is quitting
             if not self._lora_rail_on():
                 return                                   # radio off in system -> mesh idle
             lora = self._mgrs.get("lora")
