@@ -10,6 +10,7 @@ Falls back to a demo view when the backend / ESP32 is unavailable.
 Keys: TAB menu | <-/-> tab, UP/DOWN item (menu) | C cycle loot marker |
       G FIELD mode | F fullscreen | ESC = quit prompt (Y/N)
 """
+import json
 import math
 import os
 import random
@@ -21,6 +22,64 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 A = os.path.join(HERE, "assets")
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+
+# ---- player "Text size" preference (global UI font scale) --------------------
+# Three steps. LARGE is the default the owner wants (bigger than the old 1.16).
+# WDGO_UISCALE (env) overrides this and locks the in-game setting.
+TEXT_SIZES = [("NORMAL", 1.16), ("LARGE", 1.35), ("XL", 1.5)]
+_TEXT_SIZE_MAP = dict(TEXT_SIZES)
+DEFAULT_TEXT_SIZE = "LARGE"
+
+
+def _ui_prefs_path():
+    return os.path.join(os.path.expanduser("~"), ".wdgo", "ui.json")
+
+
+def load_ui_prefs():
+    try:
+        fd = os.open(_ui_prefs_path(), os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_text_size(name):
+    """Persist the chosen Text size step into ~/.wdgo/ui.json (atomic, best effort)."""
+    p = _ui_prefs_path()
+    dfd = -1
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        d = load_ui_prefs()
+        d["text_size"] = name
+        # the game runs as root and writes into the player's folder: work relative to
+        # the directory opened without following links, through a NEW private temp
+        # file, so a planted link can never redirect the write
+        dfd = os.open(os.path.dirname(p), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        tmp = ".ui.%d.%s.tmp" % (os.getpid(), os.urandom(4).hex())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(d, f)
+            os.replace(tmp, os.path.basename(p), src_dir_fd=dfd, dst_dir_fd=dfd)
+        except Exception:
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+    except Exception:
+        pass
+    finally:
+        if dfd >= 0:
+            os.close(dfd)
+
+
+def initial_text_size():
+    """Stored step name, defaulting to LARGE for new AND existing players."""
+    name = load_ui_prefs().get("text_size")
+    return name if name in _TEXT_SIZE_MAP else DEFAULT_TEXT_SIZE
 _ROOT = os.path.dirname(HERE)          # repo root, so the `watchdogs` package imports
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
@@ -99,6 +158,7 @@ TABS = [
     ]),
     ("SYSTEM", SUCCESS, [
         ("x", "STOP ALL",         "stop",                   "_stop_all",    None),
+        ("t", "Text size",        "_text_size",             "_text_size",   None),
         ("r", "Reboot ESP32",     "_reboot_esp32",          "_reboot",      None),
         ("g", "GPS",              "_toggle_gps",            "_gps_toggle",  None),
         ("l", "LoRa",             "_toggle_lora",           "_lora_toggle", None),
@@ -171,6 +231,7 @@ MENU_DESC = {
     "Prox Radar": "Open the proximity radar screen.",
     # SYSTEM
     "STOP ALL": "Stop all running attacks and scans.",
+    "Text size": "Cycle the on-screen text size: NORMAL / LARGE / XL (saved). WDGO_UISCALE overrides it.",
     "Reboot ESP32": "Reboot the ESP32 firmware.",
     "GPS": "Toggle the GPS receiver (position, fix).",
     "LoRa": "Toggle the LoRa power rail (SX1262). Off also stops MeshCore / Meshtastic.",
@@ -669,6 +730,22 @@ def main():
                                        "_toggle_sdr", "_reboot_esp32", "restart"):
             bk.set_status("flashing ESP32 - power/reset locked until it finishes")
             return True
+        # Text size = cycle NORMAL -> LARGE -> XL (saved); WDGO_UISCALE overrides + locks
+        if cmd == "_text_size":
+            # like the GPS/LoRa toggles: returns falsy so the SYSTEM menu stays open,
+            # and the new size is visible live in the open menu as you cycle it.
+            if _scale_locked:
+                bk.set_status("Text size %s (set by WDGO_UISCALE=%s) - unset it to change here"
+                              % (_scale_name[0], _env_scale_raw))
+                return
+            names = [n for n, _ in TEXT_SIZES]
+            i = names.index(_scale_name[0]) if _scale_name[0] in names else 0
+            nn = names[(i + 1) % len(names)]
+            _scale_name[0] = nn
+            _scale_box[0] = _TEXT_SIZE_MAP[nn]
+            save_text_size(nn)
+            bk.set_status("Text size: %s (%.2fx) - saved" % (nn, _scale_box[0]))
+            return
         # LoRa Mesh = unified picker (MeshCore/Meshtastic -> region/band -> preset -> chat)
         if cmd == "_lora_mesh":
             mesh_screen = True; mesh_sel = 0
@@ -895,20 +972,82 @@ def main():
             scanning = True
         bk.set_status("running " + label)
 
-    # global UI font scale — enlarges all on-screen text EXCEPT the terminal (raw=True).
-    # Applied to both text() and tw() so measurement-based layout stays consistent.
-    UISCALE = float(os.environ.get("WDGO_UISCALE", "1.16"))
+    # global UI font scale — the player "Text size" setting (SYSTEM > Text size).
+    # Held in a 1-element box so the setting can change it live; text()/tw()/gtext()
+    # and every layout helper read _scale_box[0], so measurement-based layout stays
+    # consistent at any size. WDGO_UISCALE (env) overrides the setting and locks it.
+    _env_scale_raw = os.environ.get("WDGO_UISCALE")
+    _scale_locked = _env_scale_raw is not None
+    _env_scale = None
+    if _scale_locked:
+        try:
+            _env_scale = float(_env_scale_raw)
+        except ValueError:
+            _env_scale = None
+            _scale_locked = False
+    _ts_name = initial_text_size()
+    if _scale_locked and _env_scale:
+        _scale_box = [_env_scale]
+        # show which step the override matches (e.g. "LARGE"), else the raw number
+        _match = next((n for n, v in TEXT_SIZES if abs(v - _env_scale) < 1e-6), None)
+        _scale_name = [_match or ("%.2f" % _env_scale)]
+    else:
+        _scale_box = [_TEXT_SIZE_MAP[_ts_name]]
+        _scale_name = [_ts_name]
+
+    def line_h(sz, pad=7):
+        """A line step for text drawn at `sz`: the scaled glyph box plus padding.
+        Derive vertical steps from this so lines never overlap at LARGE / XL.
+        (Named line_h, not lh: several screens use a local `lh` for a fixed step.)"""
+        return int(sz * _scale_box[0]) + pad
+
     def text(f, s, x, y, sz, col, sp=1.0, raw=False):
-        draw_text_ex(f, s, Vector2(float(x), float(y)), float(sz if raw else sz * UISCALE), sp, col)
+        draw_text_ex(f, s, Vector2(float(x), float(y)), float(sz if raw else sz * _scale_box[0]), sp, col)
     def tw(f, s, sz, sp=1.0, raw=False):
-        return measure_text_ex(f, s, float(sz if raw else sz * UISCALE), sp).x
+        return measure_text_ex(f, s, float(sz if raw else sz * _scale_box[0]), sp).x
+
+    def wrap_px(f, s, sz, maxw, sp=1.0):
+        """Word-wrap `s` so each line measures <= maxw at the real font (never by
+        character count). Over-long single words are hard-split so nothing overflows."""
+        out, cur = [], ""
+        for word in str(s).split():
+            while tw(f, word, sz, sp) > maxw and len(word) > 1:
+                cut = len(word)
+                while cut > 1 and tw(f, word[:cut], sz, sp) > maxw:
+                    cut -= 1
+                if cur:
+                    out.append(cur); cur = ""
+                out.append(word[:cut]); word = word[cut:]
+            trial = (cur + " " + word) if cur else word
+            if cur and tw(f, trial, sz, sp) > maxw:
+                out.append(cur); cur = word
+            else:
+                cur = trial
+        if cur:
+            out.append(cur)
+        return out or [""]
+
+    def clip_px(f, s, sz, maxw, sp=1.0):
+        """Trim `s` to the widest prefix that fits maxw at the real font (by measured
+        width, not character count), so a single line never runs off its panel."""
+        s = str(s)
+        if maxw <= 0 or tw(f, s, sz, sp) <= maxw:
+            return s
+        lo, hi = 0, len(s)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if tw(f, s[:mid], sz, sp) <= maxw:
+                lo = mid
+            else:
+                hi = mid - 1
+        return s[:lo]
     def halo(x, y, col, layers=((20, 26), (12, 34))):
         begin_blend_mode(BLEND_ADDITIVE)
         for rad, al in layers:
             draw_circle(int(x), int(y), rad, C(col.r, col.g, col.b, al))
         end_blend_mode()
     def gtext(f, s, x, y, sz, col, sp=1.0, g=55):
-        sz = sz * UISCALE
+        sz = sz * _scale_box[0]
         begin_blend_mode(BLEND_ADDITIVE)
         for ox, oy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
             draw_text_ex(f, s, Vector2(float(x + ox), float(y + oy)), float(sz), sp, C(col.r, col.g, col.b, g))
@@ -1189,6 +1328,9 @@ def main():
         b.draw_circle = _bc
         b.draw_image = _bi
         b.measure = lambda s, size=16: tw(mono, str(s), max(6, min(80, size)))
+        # a scaled line step for text drawn at `size` (honours the Text size setting),
+        # so bridge-drawn screens can space rows without overlap at LARGE / XL
+        b.line_h = lambda size=16, pad=7: line_h(max(6, min(80, size)), pad)
         b.key_down = lambda name: (lambda k: bool(k is not None and is_key_down(k)))(_ekey(name))
         b.key_pressed = lambda name: (lambda k: bool(k is not None and is_key_pressed(k)))(_ekey(name))
         b.view = lambda: (_extra_view[0], _extra_view[1])
@@ -2891,28 +3033,36 @@ def main():
                     text(mono, "nearby - UNKNOWN", ix2, iy2 + 17, 13, WARN)
                     text(mono, "(no resolution key)", ix2, iy2 + 33, 12, DIM)
 
+        # top-right readouts: right-aligned (measured) so they never run off the
+        # screen edge, and stacked by the scaled line height so they never overlap.
+        _rm = 18                                           # right margin
         zlab = min(ZOOM_LABELS, key=lambda zl: abs(zl[0] - zoom))[1]
-        text(mono, "Z:" + zlab, W - 100, by0 + 12, 16, TEAL)
+        _ry = by0 + 12
+        for _rt, _rc in (("Z:" + zlab, TEAL), ("NODES:%d" % len(valid), DIM),
+                         ("CL:%d" % len(clusters), DIM)):
+            text(mono, _rt, W - _rm - tw(mono, _rt, 16), _ry, 16, _rc)
+            _ry += line_h(16)
         # bottom-right map hints get a dark backing + brighter colour so they are not
-        # dark-on-dark over the map / a big map label.
-        _zh = "[+/-] zoom"; _zw = tw(mono, _zh, 14); _zx = W - 18 - _zw
-        draw_rectangle(int(_zx) - 6, by1 - 46, int(_zw) + 12, 22, C(5, 8, 13, 205))
-        text(mono, _zh, _zx, by1 - 44, 14, ICE)
-        text(mono, "NODES:%d" % len(valid), W - 118, by0 + 32, 16, DIM)
-        text(mono, "CL:%d" % len(clusters), W - 118, by0 + 52, 16, DIM)
-        # cluster-nav state hint (also backed so it stays readable over the map)
+        # dark-on-dark over the map / a big map label. Both are bottom-anchored and
+        # stacked with a scaled gap so the zoom hint never clips the cluster pill.
         if cluster_sel >= 0 and cluster_sel < len(clusters):
             _hc = clusters[cluster_sel]
             chint = "CLUSTER %d/%d  %d nodes  [ENTER] open  [<>^v] move  [C] off" % (
                 cluster_sel + 1, len(clusters), _hc["count"])
-            _chw = tw(mono, chint, 15); _chx = W - 18 - _chw
-            draw_rectangle(int(_chx) - 6, by1 - 30, int(_chw) + 12, 24, C(5, 8, 13, 205))
-            text(mono, chint, _chx, by1 - 26, 15, ICE)
+            _cfs, _ccol = 15, ICE
         else:
             chint = "[C] Cluster Select  (%d)" % len(clusters)
-            _chw = tw(mono, chint, 16); _chx = W - 18 - _chw
-            draw_rectangle(int(_chx) - 6, by1 - 30, int(_chw) + 12, 24, C(5, 8, 13, 205))
-            text(mono, chint, _chx, by1 - 26, 16, TEAL)
+            _cfs, _ccol = 16, TEAL
+        _cbh = line_h(_cfs) + 4
+        _cby = by1 - 6 - _cbh                              # cluster pill at the bottom
+        _chw = tw(mono, chint, _cfs); _chx = W - _rm - _chw
+        draw_rectangle(int(_chx) - 6, _cby, int(_chw) + 12, _cbh, C(5, 8, 13, 205))
+        text(mono, chint, _chx, _cby + 3, _cfs, _ccol)
+        _zh = "[+/-] zoom"; _zw = tw(mono, _zh, 14); _zx = W - _rm - _zw
+        _zbh = line_h(14) + 2
+        _zby = _cby - _zbh - 4                             # zoom hint stacked above it
+        draw_rectangle(int(_zx) - 6, _zby, int(_zw) + 12, _zbh, C(5, 8, 13, 205))
+        text(mono, _zh, _zx, _zby + 2, 14, ICE)
         # (the "[TAB] MENU" overlay was removed here: it duplicated the "TAB=menu"
         # hint in the header hint row below and was drawn dark-on-dark over the map.)
         # last-action readout (top-left of map, so the bottom is free for badges) —
@@ -3047,7 +3197,11 @@ def main():
                               Vector2(float(_rw), float(ty + _cham)), Vector2(float(_rw), float(ty)), _bgcut)
                 draw_rectangle(0, ty, 3, _rh, cc if on else C(cc.r, cc.g, cc.b, 170))   # left spine
                 text(dispB, nm, 14, ty + (_rh - 24) / 2, 20, HI if on else C(190, 205, 220, 255), 1)
-                text(mono, "%03d" % ((i + 1) * 2), _rw - 34, ty + 3, 11, C(cc.r, cc.g, cc.b, 150), 1)
+                # decorative index: raw (unscaled) and only drawn when the scaled tab
+                # name leaves room for it, so it never overlaps the name at LARGE / XL
+                _numx = _rw - 34
+                if 14 + tw(dispB, nm, 20, 1) + 6 <= _numx:
+                    text(mono, "%03d" % ((i + 1) * 2), _numx, ty + 3, 11, C(cc.r, cc.g, cc.b, 150), 1, raw=True)
                 _ax, _ay = float(_rw - 17), ty + _rh / 2 + 1    # right-pointing arrow
                 draw_triangle(Vector2(_ax, _ay - 5), Vector2(_ax, _ay + 5), Vector2(_ax + 7, _ay), _acc)
                 for _h in range(0, 18, 5):              # hatch block to the right of the bar
@@ -3108,18 +3262,10 @@ def main():
                 desc = MENU_DESC.get(items[sel][1], "")
                 if desc:
                     tfs = 19; maxw = 360; pad = 12
-                    lines = []; cur = ""
-                    for wrd in desc.split(" "):
-                        test = (cur + " " + wrd).strip()
-                        if cur and tw(mono, test, tfs) > maxw:
-                            lines.append(cur); cur = wrd
-                        else:
-                            cur = test
-                    if cur:
-                        lines.append(cur)
-                    lh = int(tfs * UISCALE) + 7
+                    lines = wrap_px(mono, desc, tfs, maxw)
+                    _lh = line_h(tfs)
                     bwid = int(min(maxw, max(tw(mono, ln, tfs) for ln in lines)) + pad * 2)
-                    bhei = lh * len(lines) + pad * 2 - 6
+                    bhei = _lh * len(lines) + pad * 2 - 6
                     rowy_sel = iy + (sel - first) * rowh
                     bxx = mw + 18
                     byy = int(min(max(rowy_sel - 8, by0 + 8), by1 - bhei - 8))
@@ -3130,7 +3276,7 @@ def main():
                     draw_rectangle_lines_ex(Rectangle(bxx, byy, bwid, bhei), 1, tcol)
                     draw_rectangle(bxx, byy, 3, bhei, tcol)
                     for li, ln in enumerate(lines):
-                        text(mono, ln, bxx + pad, byy + pad + li * lh, tfs, ICE)
+                        text(mono, ln, bxx + pad, byy + pad + li * _lh, tfs, ICE)
             # own clip if present, else fall back to the SYSTEM gorilla (not the human
             # char) so EXTRAS/CRISIS keep a gorilla until their own clips are added
             frames = (gchar_by_name.get(TABS[tab][0].lower())
@@ -3268,13 +3414,27 @@ def main():
         draw_rectangle(0, ty0, W, TRM, C(8, 12, 18, 255)); draw_line(0, ty0, W, ty0, EDGE)
         text(mono, "TERMINAL", 20, ty0 + 8, 16, GHOST)
         _kcol = {"tx": TEAL, "ok": SUCCESS, "warn": WARN, "err": DANGER, "raw": TXT}
-        tlines = [(ts, msg, _kcol.get(k, TXT)) for (ts, msg, k) in bk.term[-4:]] if (bk.ok and bk.term) else TERM
+        # The terminal now scales with the Text size setting too. The visible line
+        # count is derived from the scaled line height so the lines + caret always
+        # fit the band, and the message column + clip follow the scaled timestamp.
+        _tfs = 18
+        _tstep = line_h(_tfs, 6)
+        _ttop = ty0 + 32
+        _tbot = ty0 + TRM - 6
+        _tslots = max(2, (_tbot - _ttop) // _tstep)         # rows that fit incl. caret
+        _tnlines = _tslots - 1
+        _msgx = 20 + tw(mono, "00:00:00", _tfs) + 14        # msg column clears the timestamp
+        _msgw = W - _msgx - 20
+        tlines = ([(ts, msg, _kcol.get(k, TXT)) for (ts, msg, k) in bk.term[-_tnlines:]]
+                  if (bk.ok and bk.term) else TERM[-_tnlines:])
         for i, (ts, msg, col) in enumerate(tlines):
-            ly = ty0 + 32 + i * 29
-            text(mono, ts, 20, ly, 20, GHOST, raw=True); text(mono, msg[:92], 136, ly, 20, col, raw=True)
-        cary = ty0 + 32 + len(tlines) * 29
-        text(mono, "_", 20, cary, 20, TXT, raw=True)
-        if int(t * 2) % 2 == 0: draw_rectangle(42, cary + 3, 10, 17, TEAL)
+            ly = _ttop + i * _tstep
+            text(mono, ts, 20, ly, _tfs, GHOST)
+            text(mono, clip_px(mono, msg, _tfs, _msgw), _msgx, ly, _tfs, col)
+        cary = _ttop + len(tlines) * _tstep
+        text(mono, "_", 20, cary, _tfs, TXT)
+        if int(t * 2) % 2 == 0:
+            draw_rectangle(20 + int(tw(mono, " ", _tfs)) + 2, cary + 3, 10, int(_tfs * _scale_box[0]) - 3, TEAL)
 
         # STATUS (real loot counters: all-time totals + live session)
         tot = bk.totals()
@@ -3285,8 +3445,10 @@ def main():
         adsb = tot.get("adsb", 0)
         sy = H - STA
         draw_rectangle(0, sy, W, STA, VOID); draw_line(0, sy, W, sy, C(14, 20, 32, 255))
-        text(mono, "Fi:", 20, sy + 10, 18, DIM); text(monoB, str(fi), 50, sy + 10, 18, TEAL)
-        fx = 50 + tw(monoB, str(fi), 18) + 18
+        text(mono, "Fi:", 20, sy + 10, 18, DIM)
+        _fix = 20 + tw(mono, "Fi:", 18) + 6        # number sits just after the label at any text size
+        text(monoB, str(fi), _fix, sy + 10, 18, TEAL)
+        fx = _fix + tw(monoB, str(fi), 18) + 18
         # ("LoRa:IDLE" removed: it was a static label (always "IDLE") duplicating the
         # live LoRa state already shown by the header chip.)
         pre = "HS:%d PWD:%d PWN:%d  ADS-B:%d/0" % (hs, pwd, pwn, adsb)
@@ -3329,16 +3491,18 @@ def main():
             bw, bhh = 900, 250; bx = (W - bw) // 2; byv = (H - bhh) // 2
             cyber_panel(bx, byv, bw, bhh, TEAL)
             gtext(dispB, "IMPORT FLEET KEY", bx + 28, byv + 20, 24, HI, 1)
-            text(mono, "WDGFLEET1:<32 hex>:<label>  from a Marauder / CardputerZero / phone QR.  Add ' force' to replace a different key.",
+            text(mono, clip_px(mono, "WDGFLEET1:<32 hex>:<label>  from a Marauder / CardputerZero / phone QR.  Add ' force' to replace a different key.", 14, bw - 56),
                  bx + 28, byv + 54, 14, DIM)
             draw_rectangle(bx + 28, byv + 80, bw - 56, 34, C(5, 8, 13, 255))
             draw_rectangle_lines_ex(Rectangle(bx + 28, byv + 80, bw - 56, 34), 1, TEAL)
-            _shown = input_buf if len(input_buf) <= 78 else "..." + input_buf[-75:]
-            text(monoB, _shown + ("_" if int(t * 2) % 2 == 0 else " "), bx + 38, byv + 87, 17, HI)
+            _shown = input_buf + ("_" if int(t * 2) % 2 == 0 else " ")
+            while len(_shown) > 1 and tw(monoB, _shown, 17) > bw - 76:   # scroll to keep the tail in the box
+                _shown = _shown[1:]
+            text(monoB, _shown, bx + 38, byv + 87, 17, HI)
             _fm, _fok = fleet_import_msg
             if _fm:
-                text(monoB, _fm[:96], bx + 28, byv + 126, 16, SUCCESS if _fok else WARN)
-            text(mono, "Empty + ENTER reads ~/.wdgo/fleet_import.txt.  Refused while the cluster runs (one core at a time).",
+                text(monoB, clip_px(mono, _fm, 16, bw - 56), bx + 28, byv + 126, 16, SUCCESS if _fok else WARN)
+            text(mono, clip_px(mono, "Empty + ENTER reads ~/.wdgo/fleet_import.txt.  Refused while the cluster runs (one core at a time).", 14, bw - 56),
                  bx + 28, byv + 160, 14, DIM)
             text(mono, "SECRET: this key controls the whole node fleet.", bx + 28, byv + 182, 14, WARN)
             text(mono, "[ENTER] import   [CTRL+V] paste   [ESC] close", bx + 28, byv + 214, 14, GHOST)
@@ -3346,17 +3510,22 @@ def main():
         # target-input dialog (Deauth/SAE bssid+ch, BT Tracker mac)
         if input_mode and input_mode != "fleetkey":
             draw_rectangle(0, 0, W, H, C(3, 5, 9, 170))
-            bw, bhh = 540, 150; bx = (W - bw) // 2; byv = (H - bhh) // 2
+            bw = 540
+            _ebx = max(34, line_h(20, 10))                 # input box height (scaled)
+            _y1 = 20; _y2 = _y1 + line_h(24, 6); _y3 = _y2 + line_h(15, 8)
+            _y4 = _y3 + _ebx + 8
+            bhh = _y4 + line_h(14, 10)
+            bx = (W - bw) // 2; byv = (H - bhh) // 2
             cyber_panel(bx, byv, bw, bhh, tcol)
             ttl = "ENTER BSSID + CHANNEL" if input_mode == "bssid_ch" else "ENTER TARGET MAC"
-            gtext(dispB, ttl, bx + 28, byv + 22, 24, HI, 1)
+            gtext(dispB, ttl, bx + 28, byv + _y1, 24, HI, 1)
             ex = "e.g.  AA:BB:CC:DD:EE:FF 6" if input_mode == "bssid_ch" else "e.g.  AA:BB:CC:DD:EE:FF"
-            text(mono, ex, bx + 28, byv + 56, 15, DIM)
-            draw_rectangle(bx + 28, byv + 82, bw - 56, 34, C(5, 8, 13, 255))
-            draw_rectangle_lines_ex(Rectangle(bx + 28, byv + 82, bw - 56, 34), 1, tcol)
+            text(mono, ex, bx + 28, byv + _y2, 15, DIM)
+            draw_rectangle(bx + 28, byv + _y3, bw - 56, _ebx, C(5, 8, 13, 255))
+            draw_rectangle_lines_ex(Rectangle(bx + 28, byv + _y3, bw - 56, _ebx), 1, tcol)
             cur = input_buf + ("_" if int(t * 2) % 2 == 0 else " ")
-            text(monoB, cur, bx + 38, byv + 89, 20, HI)
-            text(mono, "[ENTER] fire   [ESC] cancel", bx + 28, byv + 122, 14, GHOST)
+            text(monoB, cur, bx + 38, byv + _y3 + 7, 20, HI)
+            text(mono, "[ENTER] fire   [ESC] cancel", bx + 28, byv + _y4, 14, GHOST)
 
         # LOOT DATABASE / STATS screen
         if loot_screen:
@@ -3742,7 +3911,8 @@ def main():
                         _vt = _vals[rk]            # arrows don't apply; ENTER edits
                     else:
                         _vt = ("< %s >" % _vals[rk]) if row_selected else _vals[rk]
-                    text(mono, str(_vt)[:40], px0 + 270, ry, 18, HI if row_selected else TXT)
+                    text(mono, clip_px(mono, str(_vt), 18, px0 + pw - 28 - (px0 + 270)),
+                         px0 + 270, ry, 18, HI if row_selected else TXT)
                 ry += 42
             _hint = ("[TYPE] name   [ENTER] save   [ESC] cancel" if mesh_name_edit
                      else "[UP/DOWN] row   [LEFT/RIGHT] change   [ENTER] edit/start   [ESC] back")
@@ -3789,7 +3959,9 @@ def main():
                 _tx += int(_twd) + 12
             text(mono, "[TAB] switch", px0 + pw - 28 - tw(mono, "[TAB] switch", 14), py0 + 58, 14, DIM)
             draw_line(px0 + 24, py0 + 88, px0 + pw - 24, py0 + 88, C(130, 220, 255, 120))
-            ly = py0 + 102; lh = 26; maxrows = (ph - 150) // lh
+            ly = py0 + 102; lh = max(26, line_h(18, 5)); maxrows = (py0 + ph - 60 - ly) // lh
+            _rx = px0 + 48; _rr = px0 + pw - 28           # row text left / right bounds
+            _c_pwd = _rx + max(300, int(tw(mono, "M" * 22, 18)))   # password column (scales)
 
             if data_tab == 0:                           # Evil Twin / portal credentials
                 rows = caps
@@ -3800,7 +3972,7 @@ def main():
                 for i, c in enumerate(rows[data_scroll:data_scroll + maxrows]):
                     ry = ly + i * lh
                     draw_circle(px0 + 34, ry + 9, 3, ICE)
-                    text(mono, c[:108], px0 + 48, ry, 18, ICE)
+                    text(mono, clip_px(mono, c, 18, _rr - _rx), _rx, ry, 18, ICE)
             else:                                       # WPA-sec cracked WiFi
                 rows = crk
                 if not rows:
@@ -3810,16 +3982,18 @@ def main():
                 for i, e in enumerate(rows[data_scroll:data_scroll + maxrows]):
                     ry = ly + i * lh
                     draw_circle(px0 + 34, ry + 9, 3, SUCCESS)
-                    text(monoB, e["ssid"][:28], px0 + 48, ry, 18, HI)
-                    if e.get("n", 1) > 1:
-                        text(mono, "x%d" % e["n"], px0 + 310, ry + 2, 13, DIM)
-                    text(mono, e["password"][:40], px0 + 360, ry, 18, SUCCESS)
+                    _nb = ("  x%d" % e["n"]) if e.get("n", 1) > 1 else ""
+                    text(monoB, clip_px(mono, e["ssid"], 18, _c_pwd - _rx - 16 - tw(mono, _nb, 13)),
+                         _rx, ry, 18, HI)
+                    if _nb:
+                        text(mono, _nb.strip(), _c_pwd - 12 - tw(mono, _nb.strip(), 13), ry + 2, 13, DIM)
+                    _macw = (tw(mono, e["ap_mac"], 13) + 16) if e["ap_mac"] else 0
+                    text(mono, clip_px(mono, e["password"], 18, _rr - _c_pwd - _macw), _c_pwd, ry, 18, SUCCESS)
                     if e["ap_mac"]:
-                        text(mono, e["ap_mac"], px0 + pw - 28 - tw(mono, e["ap_mac"], 13),
-                             ry + 2, 13, DIM)
+                        text(mono, e["ap_mac"], _rr - tw(mono, e["ap_mac"], 13), ry + 2, 13, DIM)
                 if rows:
-                    text(mono, "SSID", px0 + 48, py0 + 92, 12, DIM)
-                    text(mono, "PASSWORD", px0 + 360, py0 + 92, 12, DIM)
+                    text(mono, "SSID", _rx, py0 + 92, 12, DIM)
+                    text(mono, "PASSWORD", _c_pwd, py0 + 92, 12, DIM)
 
             _n = len(caps) if data_tab == 0 else len(crk)
             if _n > maxrows:
@@ -3885,7 +4059,8 @@ def main():
                 for lab2, cx in cols:
                     text(mono, lab2, cx, hy, 14, DIM)
                 draw_line(px0 + 24, hy + 20, px0 + pw - 24, hy + 20, EDGE)
-                ly = hy + 30; lh = 26; maxrows = (ph - 150) // lh
+                ly = hy + 30; lh = max(26, line_h(16, 5)); maxrows = (py0 + ph - 60 - ly) // lh
+                _colx = [cx for _, cx in cols] + [px0 + pw - 24]   # column bounds for clipping
                 if not rows:
                     text(mono, "no results yet - is the ESP32 connected / scan still running?", px0 + 48, ly + 10, 18, WARN)
                 scan_modal_scroll = max(0, min(scan_modal_scroll, max(0, len(rows) - maxrows)))
@@ -3896,19 +4071,20 @@ def main():
                         auth = str(getattr(r, "auth", "") or "")
                         secured = any(s in auth.upper() for s in ("WPA", "WEP", "PSK", "SAE"))
                         draw_circle(px0 + 34, ry + 9, 3, DANGER if secured else SUCCESS)
-                        text(monoB, ssid[:36], px0 + 48, ry, 16, HI)
-                        text(mono, str(getattr(r, "bssid", ""))[:20], px0 + 372, ry, 14, DIM)
+                        text(monoB, clip_px(mono, ssid, 16, _colx[1] - _colx[0] - 12), px0 + 48, ry, 16, HI)
+                        text(mono, clip_px(mono, str(getattr(r, "bssid", "")), 14, _colx[2] - _colx[1] - 8), px0 + 372, ry, 14, DIM)
                         text(mono, str(getattr(r, "channel", ""))[:4], px0 + 580, ry, 15, TXT)
                         text(mono, str(getattr(r, "rssi", ""))[:6], px0 + 650, ry, 15, sigcol(getattr(r, "rssi", "")))
-                        text(mono, ("OPEN" if not secured else auth[:18]), px0 + 760, ry, 14, WARN if not secured else TXT)
+                        text(mono, ("OPEN" if not secured else clip_px(mono, auth, 14, _colx[5] - _colx[4])),
+                             px0 + 760, ry, 14, WARN if not secured else TXT)
                     else:
                         mac, rssi, name, tag = (tuple(r) + ("", "", "", ""))[:4]
                         draw_circle(px0 + 34, ry + 9, 3, MAGENTA if tag else ICE)
-                        text(monoB, (str(name)[:42] or "?"), px0 + 48, ry, 16, HI)
-                        text(mono, str(mac)[:20], px0 + 430, ry, 14, DIM)
+                        text(monoB, clip_px(mono, (str(name) or "?"), 16, _colx[1] - _colx[0] - 12), px0 + 48, ry, 16, HI)
+                        text(mono, clip_px(mono, str(mac), 14, _colx[2] - _colx[1] - 8), px0 + 430, ry, 14, DIM)
                         text(mono, str(rssi)[:6], px0 + 660, ry, 15, sigcol(rssi))
                         if tag:
-                            text(monoB, str(tag)[:16], px0 + 800, ry, 14, MAGENTA)
+                            text(monoB, clip_px(mono, str(tag), 14, _colx[4] - _colx[3]), px0 + 800, ry, 14, MAGENTA)
                 if len(rows) > maxrows:
                     text(mono, "%d-%d / %d" % (scan_modal_scroll + 1, min(len(rows), scan_modal_scroll + maxrows), len(rows)),
                          px0 + pw - 130, py0 + ph - 54, 13, DIM)
@@ -4044,7 +4220,7 @@ def main():
                                 _cur = _tst
                         if _cur:
                             _clines.append(_cur)
-                    _cy0 = 212; _clh = int(_cfs * UISCALE) + 7
+                    _cy0 = 212; _clh = line_h(_cfs)
                     _cbot = H - 262                    # keep clear of the OUTPUT label
                     _cvis = max(1, (_cbot - _cy0) // _clh)
                     comp_scroll = max(0, min(comp_scroll, max(0, len(_clines) - _cvis)))
@@ -4063,12 +4239,15 @@ def main():
                     on = i == comp_sel; ry = 100 + i * 32
                     if on: draw_rectangle(24, ry - 4, 420, 28, C(tcol.r, tcol.g, tcol.b, 40)); draw_rectangle(24, ry - 4, 3, 28, tcol)
                     text(monoB, mr, 40, ry, 18, HI if on else TXT)
-            # log panel (bottom)
-            ly0 = H - 230; log = log[-11:]
+            # log panel (bottom) — line step + count derive from the scaled line height
+            ly0 = H - 230
+            _llh = line_h(15, 3)
+            _lcount = max(3, (H - 40 - ly0) // _llh)
+            log = log[-_lcount:]
             draw_line(24, ly0 - 8, W - 24, ly0 - 8, EDGE)
             text(mono, "OUTPUT", 24, ly0 - 26, 13, GHOST)
             for i, m in enumerate(log):
-                text(mono, str(m)[:120], 24, ly0 + i * 18, 15, TXT)
+                text(mono, clip_px(mono, str(m), 15, W - 48), 24, ly0 + i * _llh, 15, TXT)
             text(mono, "[UP/DOWN] select   [ENTER] run   [ESC] close", 24, H - 30, 14, GHOST)
 
         # FLASH ESP32 board picker
@@ -4289,7 +4468,9 @@ def main():
                                  (650, "CLASS"), (812, "LINK"), (900, "CHANS"), (1040, "CYCLE")):
                     text(mono, _cl, _cx, _hy, 15, C(120, 140, 160, 255))
                 draw_line(40, _hy + 22, W - 40, _hy + 22, EDGE)
-                _rows_fit = max(1, (H - 176 - (_hy + 36)) // 48)
+                _m2y = line_h(19, 2)                     # the card's 2nd line sits below the 1st
+                _mrh = max(48, _m2y + line_h(14, 4))     # scaled 2-line card height
+                _rows_fit = max(1, (H - 176 - (_hy + 36)) // _mrh)
                 # cursor + scroll follow each other within the visible window
                 mon_sel = max(0, min(mon_sel, len(mon_cards) - 1))
                 if mon_sel < mon_scroll: mon_scroll = mon_sel
@@ -4297,7 +4478,7 @@ def main():
                 mon_scroll = max(0, min(mon_scroll, max(0, len(mon_cards) - _rows_fit)))
                 for i, c in enumerate(mon_cards[mon_scroll:mon_scroll + _rows_fit]):
                     _idx = mon_scroll + i
-                    ry = _hy + 36 + i * 48
+                    ry = _hy + 36 + i * _mrh
                     if _idx == mon_sel:          # highlight the cursor row
                         draw_rectangle(24, ry - 4, W - 48, 44, C(34, 211, 219, 26))
                         draw_rectangle(24, ry - 4, 3, 44, TEAL)
@@ -4310,9 +4491,9 @@ def main():
                     if _pick_ok or _picked:      # checkbox on pickable cards and on any pick
                         text(monoB, "[x]" if _picked else "[ ]", 40, ry, 18,
                              SUCCESS if _picked else DIM)
-                    text(monoB, (c["model"] or "?")[:18], 84, ry, 19,
-                         DIM if _ex else (SUCCESS if _qual else WARN))
-                    _mx = 84 + int(tw(monoB, (c["model"] or "?")[:18], 19)) + 10
+                    _model = clip_px(mono, (c["model"] or "?"), 19, 300 - 84 - 10)
+                    text(monoB, _model, 84, ry, 19, DIM if _ex else (SUCCESS if _qual else WARN))
+                    _mx = 84 + int(tw(monoB, _model, 19)) + 10
                     _pm = mon_pin_mode.get(c["phy"])      # [P] pin band mode: show PIN 2.4 / PIN 5
                     if _pm and _mx < 288:
                         _plbl = "PIN " + _pm
@@ -4411,14 +4592,14 @@ def main():
                         while _fs > 10 and tw(monoB, _l2, _fs) > W - 120: _fs -= 1
                         while len(_l2) > 10 and tw(monoB, _l2, _fs) > W - 120:
                             _l2 = _l2[:-6] + "..."
-                        text(monoB, _l2, 84, ry + 22, _fs, _c2)
+                        text(monoB, _l2, 84, ry + _m2y, _fs, _c2)
                     elif _ex:
                         _xl = ("NO DRIVER - [D] loads it until reboot" if _nodrv
                                else "NOT USED: " + _ex)
                         _xs = 14
                         while _xs > 10 and tw(mono, _xl, _xs) > W - 100:   # keep the hint whole
                             _xs -= 1
-                        text(mono, _xl, 84, ry + 22, _xs, DANGER if _nodrv else WARN)
+                        text(mono, _xl, 84, ry + _m2y, _xs, DANGER if _nodrv else WARN)
                     else:
                         _cl = chplan.ranges(_pc["channels"]) or "-"
                         _bands = {chplan.BAND_24: (1,), chplan.BAND_5: (2,)}.get(mon_band, (1, 2))
@@ -4434,8 +4615,8 @@ def main():
                             _fs -= 1
                         while len(_line) > 10 and tw(mono, _line, _fs) > W - 120:
                             _line = _line[:-6] + "..."
-                        text(mono, _line, 84, ry + 22, _fs, DIM)
-                _lb = _hy + 36 + _rows_fit * 48          # just under the card list
+                        text(mono, _line, 84, ry + _m2y, _fs, DIM)
+                _lb = _hy + 36 + _rows_fit * _mrh          # just under the card list
                 if len(mon_cards) > _rows_fit:
                     text(mono, "cards %d-%d of %d   [UP/DOWN] scroll" % (
                         mon_scroll + 1, min(len(mon_cards), mon_scroll + _rows_fit), len(mon_cards)),
@@ -4986,8 +5167,10 @@ def main():
                 _bt = "band: %s  [<>]" % _bl
                 text(mono, _bt, W - 24 - tw(mono, _bt, 15), 15, 15, tcolr)
             # message log (scrollable, newest at bottom)
-            lx0 = 24; ltop = 58; lbot = H - 68; lh = 22
+            lx0 = 24; ltop = 58; lbot = H - 68; lh = max(22, line_h(18, 4))
             maxlines = (lbot - ltop) // lh
+            # keep the log clear of the nodes side-panel and the screen edge at any size
+            _logr = (W - 360 if (msg_screen in ("meshcore", "mesh") and mc_contacts_panel) else W) - lx0 - 16
             total = len(mlog)
             end = max(0, total - msg_scroll)
             start = max(0, end - maxlines)
@@ -4996,7 +5179,7 @@ def main():
             for i, (d, txt, kind) in enumerate(mlog[start:end]):
                 ry = ltop + i * lh
                 col = mcol.get(kind, TXT)
-                text(mono, (mpre.get(kind, "  ") + txt)[:118], lx0, ry, 18, col)
+                text(mono, clip_px(mono, mpre.get(kind, "  ") + txt, 18, _logr), lx0, ry, 18, col)
             if msg_scroll > 0:
                 text(mono, "SCROLL +%d (DOWN to catch up)" % msg_scroll, W - 320, ltop, 14, WARN)
             # input bar
@@ -5088,7 +5271,7 @@ def main():
                     draw_rectangle(px0 + 20, rowy - 4, 3, 30, DANGER)
                 tagc = TEAL if ph_html is None else MAGENTA
                 text(monoB, "o", px0 + 32, rowy, 18, tagc)
-                text(mono, pn[:46], px0 + 54, rowy + 1, 19, HI if on else TXT)
+                text(mono, clip_px(mono, pn, 19, px0 + pw - 20 - (px0 + 54)), px0 + 54, rowy + 1, 19, HI if on else TXT)
             text(mono, "[UP/DOWN] move   [ENTER] launch   [ESC] back",
                  px0 + 28, py0 + ph - 28, 14, GHOST)
 
@@ -5102,7 +5285,7 @@ def main():
             draw_circle(tx0 + tw0 - 22, ty0 + 20, 5, PURPLE if blinkr else C(40, 20, 50, 255))
             draw_ring(Vector2(tx0 + tw0 - 22, ty0 + 20), 8, 9, -50, 50, 12, C(178, 59, 214, 140 if blinkr else 40))
             text(monoB, "MESHCORE", tx0 + 16, ty0 + 8, 15, PURPLE)
-            text(mono, _toast[:56], tx0 + 16, ty0 + 30, 18, HI)
+            text(mono, clip_px(mono, _toast, 18, tw0 - 32), tx0 + 16, ty0 + 30, 18, HI)
 
         # QUIT modal — module-aware (GPS/LoRa/SDR); USB stays powered for the XIAO
         if confirm_quit:
@@ -5110,47 +5293,59 @@ def main():
             _busy = bk.flash_busy()
             _mods = quit_modules if not _busy else []
             _qnote = "" if _busy else bk.monitor_quit_note()   # a running multi-card test
-            _dy = 22 if _qnote else 0                          # extra room for the note line
-            bw = 560          # wide enough for "loot stays on the SD card" either way
-            bhh = (158 + (58 if _mods else 0)
-                   + (34 if (quit_can_restore and not _busy) else 0) + _dy)
+            # vertical rhythm scales with the Text size setting: box height and every
+            # row offset derive from line_h(), so nothing overlaps or spills at LARGE / XL.
+            bw = 600          # wide enough for the "ACTIVE MODULES" line at XL
+            _ph = line_h(30, 16)                                   # title band
+            _rows_h = (line_h(17) + line_h(15) if _mods else line_h(16))   # status line(s)
+            _rows_h += line_h(15) if _qnote else 0                 # the multi-card note
+            _btn_h = line_h(26, 12) if (_busy or not (_mods or quit_can_restore)) else line_h(22, 12)
+            _rst_h = line_h(20, 10) if (quit_can_restore and not _busy and (_mods or quit_can_restore)) else 0
+            _foot_h = line_h(13, 10) if (not _busy and (_mods or quit_can_restore)) else 0
+            bhh = 20 + _ph + _rows_h + _btn_h + _rst_h + _foot_h + 16
             bx = (W - bw) // 2; byv = (H - bhh) // 2
             cyber_panel(bx, byv, bw, bhh, MAGENTA)
-            gtext(dispB, "QUIT WatchDogsGo?", bx + 32, byv + 28, 30, HI, 1)
+            gtext(dispB, "QUIT WatchDogsGo?", bx + 32, byv + 20, 30, HI, 1)
+            _cy = byv + 20 + _ph
             if _busy:
                 text(mono, "FLASH IN PROGRESS - cannot quit, wait for it to finish",
-                     bx + 32, byv + 74, 16, DANGER)
-                gtext(dispB, "[N] NO", bx + bw - 150, byv + 106, 26, TEAL, 1)
+                     bx + 32, _cy, 16, DANGER)
+                _cy += line_h(16)
+                gtext(dispB, "[N] NO", bx + bw - 32 - tw(dispB, "[N] NO", 26, 1), _cy, 26, TEAL, 1)
             elif _mods or quit_can_restore:
                 # Show R whenever a pre-launch restore is possible, even with no active
                 # modules (the R key already works in that case — don't hide it).
                 if _mods:
-                    text(mono, "ACTIVE MODULES:  " + "   ".join(_mods), bx + 32, byv + 68, 17, WARN)
-                    text(mono, "Power them down before leaving?", bx + 32, byv + 92, 15, DIM)
-                    _ry = byv + 122
+                    text(mono, "ACTIVE MODULES:  " + "   ".join(_mods), bx + 32, _cy, 17, WARN)
+                    _cy += line_h(17)
+                    text(mono, "Power them down before leaving?", bx + 32, _cy, 15, DIM)
+                    _cy += line_h(15)
                 else:
                     text(mono, "no active modules   -   loot stays on the SD card",
-                         bx + 32, byv + 74, 16, DIM)
-                    _ry = byv + 106
+                         bx + 32, _cy, 16, DIM)
+                    _cy += line_h(16)
                 if _qnote:
-                    text(mono, _qnote, bx + 32, _ry - 18, 15, WARN)
-                _ry += _dy
+                    text(mono, _qnote, bx + 32, _cy, 15, WARN)
+                    _cy += line_h(15)
                 if _mods:
-                    gtext(dispB, "[Y] OFF & QUIT", bx + 32, _ry, 22, MAGENTA, 1)
-                    gtext(dispB, "[L] LEAVE ON", bx + 300, _ry, 22, TEAL, 1)
+                    gtext(dispB, "[Y] OFF & QUIT", bx + 32, _cy, 22, MAGENTA, 1)
+                    gtext(dispB, "[L] LEAVE ON", bx + 48 + tw(dispB, "[Y] OFF & QUIT", 22, 1), _cy, 22, TEAL, 1)
                 else:
-                    gtext(dispB, "[Y] QUIT", bx + 32, _ry, 22, MAGENTA, 1)
+                    gtext(dispB, "[Y] QUIT", bx + 32, _cy, 22, MAGENTA, 1)
+                _cy += _btn_h
                 if quit_can_restore:
-                    gtext(dispB, "[R] RESTORE PRE-LAUNCH", bx + 32, _ry + 34, 20, ICE, 1)
-                _fy = byv + bhh - 26
-                text(mono, "[N] cancel   -   loot stays on the SD card", bx + 32, _fy, 13, GHOST)
+                    gtext(dispB, "[R] RESTORE PRE-LAUNCH", bx + 32, _cy, 20, ICE, 1)
+                    _cy += _rst_h
+                text(mono, "[N] cancel   -   loot stays on the SD card", bx + 32, _cy, 13, GHOST)
             else:
                 text(mono, "no active modules   -   loot stays on the SD card",
-                     bx + 32, byv + 74, 16, DIM)
+                     bx + 32, _cy, 16, DIM)
+                _cy += line_h(16)
                 if _qnote:
-                    text(mono, _qnote, bx + 32, byv + 96, 15, WARN)
-                gtext(dispB, "[Y] YES", bx + 32, byv + 106 + _dy, 26, MAGENTA, 1)
-                gtext(dispB, "[N] NO", bx + bw - 150, byv + 106 + _dy, 26, TEAL, 1)
+                    text(mono, _qnote, bx + 32, _cy, 15, WARN)
+                    _cy += line_h(15)
+                gtext(dispB, "[Y] YES", bx + 32, _cy, 26, MAGENTA, 1)
+                gtext(dispB, "[N] NO", bx + bw - 32 - tw(dispB, "[N] NO", 26, 1), _cy, 26, TEAL, 1)
 
         # MULTI-CARD MONITOR confirm modal (Y/N) — start / switch / load driver / forget preferred
         if mon_confirm is not None:

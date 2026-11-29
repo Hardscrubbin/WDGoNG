@@ -1028,6 +1028,53 @@ class HubScreen:
             out.append(line)
         return out
 
+    # ---- scale-aware layout helpers (the bridge honours the Text size setting) ----
+    @staticmethod
+    def _lh(b, size, pad=6):
+        """Scaled line step for text drawn at `size`. Uses the bridge's own scaled
+        line height when available, else estimates it from the measured glyph width
+        (JetBrains Mono: em height ~= advance * 44/20)."""
+        try:
+            return int(b.line_h(size, pad))
+        except Exception:
+            return int(b.measure("M", size) * 2.2) + pad
+
+    @staticmethod
+    def _clip(b, s, size, maxw):
+        """Widest prefix of `s` that fits maxw at the real (scaled) font."""
+        s = str(s)
+        if maxw <= 0 or b.measure(s, size) <= maxw:
+            return s
+        lo, hi = 0, len(s)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if b.measure(s[:mid], size) <= maxw:
+                lo = mid
+            else:
+                hi = mid - 1
+        return s[:lo]
+
+    @classmethod
+    def _wrap_w(cls, b, text, size, maxw):
+        """Word-wrap `text` so every line fits maxw px at the real (scaled) font."""
+        out, cur = [], ""
+        for word in str(text).split():
+            while b.measure(word, size) > maxw and len(word) > 1:
+                head = cls._clip(b, word, size, maxw)
+                if not head:
+                    break
+                if cur:
+                    out.append(cur); cur = ""
+                out.append(head); word = word[len(head):]
+            trial = (cur + " " + word) if cur else word
+            if cur and b.measure(trial, size) > maxw:
+                out.append(cur); cur = word
+            else:
+                cur = trial
+        if cur:
+            out.append(cur)
+        return out or [""]
+
     def _draw_detail(self, b, w, h, e):
         """A card over the list: everything worth knowing before installing."""
         mw, mh = min(w - 40, 980), min(h - 24, 560)
@@ -1036,7 +1083,6 @@ class HubScreen:
         b.draw_rect(x0, y0, mw, mh, "void", True, 255)
         b.draw_rect(x0, y0, mw, mh, "ice", False, 255)
         x, y, right = x0 + 22, y0 + 16, x0 + mw - 22
-        cols = max(20, int((mw - 44) / max(1.0, b.measure("M" * 20, 15) / 20.0)))
         st = self._status(e)
         tag, col = {"installed": ("INSTALLED", "success"), "update": ("UPDATE AVAILABLE", "warn"),
                     "modified": ("LOCAL COPY DIFFERS", "warn"),
@@ -1046,69 +1092,87 @@ class HubScreen:
         if icon and hasattr(b, "draw_image"):
             b.draw_image("hub-icon-" + e["sha"][:16] + ".png", icon[0], icon[1], icon[2], x, y, 1, 255)
             tx = x + icon[0] + 16
-        b.draw_text(e["name"][:40], tx, y, 24, "hi", True)
-        b.draw_text(tag, right - b.measure(tag, 15), y + 6, 15, col, True)
+        # scaled line steps so nothing overlaps at LARGE / XL (bridge-driven scale)
+        _lh24 = self._lh(b, 24); _lh15 = self._lh(b, 15)
+        _lh14 = self._lh(b, 14); _lh13 = self._lh(b, 13)
+        avail_w = right - x
+        tagw = b.measure(tag, 15)
+        b.draw_text(self._clip(b, e["name"][:40], 24, (right - tagw - 12) - tx), tx, y, 24, "hi", True)
+        b.draw_text(tag, right - tagw, y + 4, 15, col, True)
+        my = y + _lh24
         pre = "v%s   by " % e["version"]
-        b.draw_text(pre, tx, y + 34, 15, "dim", False)
+        b.draw_text(pre, tx, my, 15, "dim", False)
         ax = tx + b.measure(pre, 15)
         who = e["author"][:28] + ("  (official)" if e["official"] else "")
-        b.draw_text(who, ax, y + 34, 15, "success" if e["official"] else "dim", e["official"])
-        b.draw_text("   " + e["category"], ax + b.measure(who, 15), y + 34, 15, "dim", False)
+        b.draw_text(who, ax, my, 15, "success" if e["official"] else "dim", e["official"])
+        b.draw_text("   " + e["category"], ax + b.measure(who, 15), my, 15, "dim", False)
+        my += _lh15
         if e.get("tags"):
-            b.draw_text("  ".join("#" + t for t in e["tags"][:8])[:cols], tx, y + 56, 14, "dim", False)
-        y += max(78, (icon[1] + 10) if icon else 0)
-        b.draw_line(x, y + 4, right, y + 4, "edge", 1)
-        y += 16
-        # the description: larger type, and scrollable when it does not fit
-        big = max(20, int((mw - 44 - 18) / max(1.0, b.measure("M" * 20, 18) / 20.0)))
-        text = [(ln, True) for ln in self._wrap(e["description"] or "(no description)", big)]
-        about = self._wrap(self._about_text(e), big)
+            b.draw_text(self._clip(b, "  ".join("#" + t for t in e["tags"][:8]), 14, avail_w),
+                        tx, my, 14, "dim", False)
+            my += _lh14
+        y = max(my, y + ((icon[1] + 12) if icon else 0)) + 2
+        b.draw_line(x, y, right, y, "edge", 1)
+        y += 14
+        # ---- bottom fixed block: scaled steps, anchored to the card's bottom edge ----
+        keys_y = y0 + mh - _lh14 - 8
+        msg_y = keys_y - _lh14 - 2
+        chk_y = msg_y - _lh13 - 6
+        src_y = chk_y - _lh13
+        nperm = len(e["permissions"]) or 1
+        rat_y = src_y - _lh14
+        perm_top = rat_y - nperm * _lh14 - 6
+        foot = max(y + self._lh(b, 18), perm_top - 12)    # divider above the block
+        # the description: larger type, scrollable when it does not fit the gap above
+        desc_step = self._lh(b, 18)
+        big_w = avail_w - 18
+        text = [(ln, True) for ln in self._wrap_w(b, e["description"] or "(no description)", 18, big_w)]
+        about = self._wrap_w(b, self._about_text(e), 18, big_w)
         if about:
             text += [("", False)] + [(ln, False) for ln in about]
-        foot = y0 + mh - 180                              # the fixed block below starts here
-        step = 24
-        fit = max(1, (foot - 6 - y) // step)
+        fit = max(1, (foot - 4 - y) // desc_step)
         self._scroll_max = max(0, len(text) - fit)
         self._scroll = max(0, min(self._scroll, self._scroll_max))
+        dy = y
         for ln, bold in text[self._scroll:self._scroll + fit]:
             if ln:
-                b.draw_text(ln, x, y, 18, "hi" if bold else "txt", bold)
-            y += step
+                b.draw_text(ln, x, dy, 18, "hi" if bold else "txt", bold)
+            dy += desc_step
         if self._scroll_max:                              # scrollbar on the right edge
-            track_y, track_h = foot - 6 - fit * step, fit * step - 4
-            b.draw_rect(right - 4, track_y, 4, track_h, "edge", True, 255)
+            track_h = fit * desc_step - 4
+            b.draw_rect(right - 4, y, 4, track_h, "edge", True, 255)
             th = max(16, track_h * fit // len(text))
-            b.draw_rect(right - 4, track_y + (track_h - th) * self._scroll // self._scroll_max, 4, th,
+            b.draw_rect(right - 4, y + (track_h - th) * self._scroll // self._scroll_max, 4, th,
                         "ice", True, 255)
-        y = foot
-        b.draw_line(x, y, right, y, "edge", 1)
-        y += 10
+        b.draw_line(x, foot, right, foot, "edge", 1)
         if e["permissions"]:
-            b.draw_text("ASKS FOR", x, y, 14, "warn", True)
+            b.draw_text("ASKS FOR", x, perm_top, 14, "warn", True)
+            px = x + max(116, b.measure("ASKS FOR   ", 14))
+            py = perm_top
             for p in e["permissions"]:
-                b.draw_text("%s - %s" % (p, self._PERM_TEXT.get(p, "")), x + 110, y, 14, "warn", False)
-                y += 19
+                b.draw_text(self._clip(b, "%s - %s" % (p, self._PERM_TEXT.get(p, "")), 14, right - px),
+                            px, py, 14, "warn", False)
+                py += _lh14
         else:
-            b.draw_text("ASKS FOR   nothing - no permissions", x, y, 14, "success", True)
-            y += 19
-        y = max(y + 4, foot + 54)
+            b.draw_text("ASKS FOR   nothing - no permissions", x, perm_top, 14, "success", True)
         rt = self._ratings.get(e["id"])
         if rt:
-            b.draw_text("%d bananas / %d peels" % (rt["banana"], rt["peel"]), x, y, 14, "warn", True)
+            _rtxt = "%d bananas / %d peels" % (rt["banana"], rt["peel"])
+            b.draw_text(_rtxt, x, rat_y, 14, "warn", True)
             if rt["url"]:
-                b.draw_text(("vote: " + rt["url"])[:cols - 26], x + 230, y, 13, "ice", False)
-        y += 21
+                vx = x + b.measure(_rtxt + "    ", 14)
+                b.draw_text(self._clip(b, "vote: " + rt["url"], 13, right - vx), vx, rat_y, 13, "ice", False)
         src = browse_url(hub_url(), e["id"]) or "the hub repo, folder extras/%s/" % e["id"]
-        b.draw_text(("source: " + src)[:cols], x, y, 13, "teal", False)
-        y += 19
-        b.draw_text("checksum %s   %s" % (e["sha"][:16], "official extra from the hub's maintainer" if e["official"]
-                                         else "made by its author, not by LOCOSP - at your own risk"),
-                    x, y, 13, "dim", False)
+        b.draw_text(self._clip(b, "source: " + src, 13, avail_w), x, src_y, 13, "teal", False)
+        b.draw_text(self._clip(b, "checksum %s   %s" % (e["sha"][:16],
+                    "official extra from the hub's maintainer" if e["official"]
+                    else "made by its author, not by LOCOSP - at your own risk"), 13, avail_w),
+                    x, chk_y, 13, "dim", False)
         keys = "[I] install / update   [X] remove   [ENTER] close"
         if self._scroll_max:
             keys = "[UP/DOWN] scroll   " + keys
-        b.draw_text(self._msg[:cols], x, y0 + mh - 46, 14, self._msg_col, True)
-        b.draw_text(keys, x, y0 + mh - 24, 14, "teal", False)
+        b.draw_text(self._clip(b, self._msg, 14, avail_w), x, msg_y, 14, self._msg_col, True)
+        b.draw_text(self._clip(b, keys, 14, avail_w), x, keys_y, 14, "teal", False)
 
     def _visible(self):
         """Rows after the category filter and the search box (all words must match)."""
@@ -1134,7 +1198,20 @@ class HubScreen:
             typed = list(b.chars()) if hasattr(b, "chars") else []
         except Exception:
             typed = []
-        per_page = max(3, (h - 52 - 196) // 26)
+        # scaled layout: every row/step derives from the (scaled) line height so the
+        # list, its header and its footer never overlap or run off at LARGE / XL.
+        rh = max(22, self._lh(b, 16, 6))
+        _hdr_y2 = self._lh(b, 15)
+        _search_y = _hdr_y2 + self._lh(b, 14)
+        _list_y0 = _search_y + self._lh(b, 15) + 4
+        _keys_y = h - self._lh(b, 14) - 6
+        _msg_y = _keys_y - self._lh(b, 15) - 2            # message BOTTOM line
+        _msg_y1 = _msg_y - self._lh(b, 15)                # message 2nd (upper) line when it wraps
+        _hint_y = _msg_y1 - self._lh(b, 14) - 8
+        _asks_y = _hint_y - self._lh(b, 14)
+        _desc_y = _asks_y - self._lh(b, 15)
+        _list_bot = _desc_y - 10
+        per_page = max(3, (_list_bot - _list_y0) // rh)
 
         if ready and self._searching and self._detail is None:
             # the search box owns the keyboard: letters are text, not commands
@@ -1220,26 +1297,26 @@ class HubScreen:
         rows = self._visible()
         self._sel = max(0, min(self._sel, len(rows) - 1))
         b.draw_text("Reviewed extras - signed index, checksum verified, always sandboxed", 0, 0, 15, "dim", False)
-        b.draw_text("Green author = official extra by LOCOSP. All others are by their own authors -",
-                    0, 22, 14, "warn", False)
-        b.draw_text("install and run them at your own risk.", b.measure(
-            "Green author = official extra by LOCOSP. All others are by their own authors - ", 14), 22, 14, "warn", False)
+        _l2 = "Green author = official extra by LOCOSP. All others are by their own authors -"
+        b.draw_text(_l2, 0, _hdr_y2, 14, "warn", False)
+        b.draw_text("install and run them at your own risk.", b.measure(_l2 + " ", 14), _hdr_y2, 14, "warn", False)
         # search / filter line
-        y = 46
         cursor = "_" if self._searching and int(time.monotonic() * 2) % 2 == 0 else " "
         if self._searching or self._query:
-            b.draw_text("search: %s%s" % (self._query, cursor), 0, y, 15, "hi" if self._searching else "ice", True)
+            b.draw_text("search: %s%s" % (self._query, cursor), 0, _search_y, 15,
+                        "hi" if self._searching else "ice", True)
         else:
-            b.draw_text("[/] search", 0, y, 14, "dim", False)
+            b.draw_text("[/] search", 0, _search_y, 14, "dim", False)
         info = "%d of %d" % (len(rows), len(self._rows))
         if self._cat_filter:
             info = "category: %s    %s" % (self._cat_filter, info)
-        b.draw_text(info, w - b.measure(info, 14) - 8, y, 14, "ice" if self._cat_filter else "dim", False)
-        y = 74
+        b.draw_text(info, w - b.measure(info, 14) - 8, _search_y, 14, "ice" if self._cat_filter else "dim", False)
+        y = _list_y0
         if not rows:
             b.draw_text("(nothing listed)" if not self._rows else "(no extra matches - [BACKSPACE] clears the filter)",
                         0, y, 16, "dim", False)
         top = max(0, min(self._sel - per_page // 2, max(0, len(rows) - per_page)))
+        cw = b.measure("M" * 20, 16) / 20.0                   # monospace: columns by character
         for i, e in enumerate(rows[top:top + per_page]):
             idx = top + i
             st = self._status(e)
@@ -1248,33 +1325,42 @@ class HubScreen:
                         "local": ("LOCAL EXTRA", "warn"),
                         "needs-game-update": ("NEEDS GAME UPDATE", "danger")}.get(st, ("", "dim"))
             if idx == self._sel:
-                b.draw_rect(-6, y - 3, w + 6, 24, "edge", True, 150)
+                b.draw_rect(-6, y - 3, w + 6, rh - 2, "edge", True, 150)
             rowc, bold = ("hi" if idx == self._sel else "txt"), idx == self._sel
-            cw = b.measure("M" * 20, 16) / 20.0               # monospace: columns by character
             b.draw_text("%-20s v%-8s" % (e["name"][:20], e["version"]), 0, y, 16, rowc, bold)
             # the maintainer's own extras (per the SIGNED catalogue) are the only green ones
             b.draw_text(e["author"][:14], 31 * cw, y, 16, "success" if e["official"] else rowc,
                         bold or e["official"])
             b.draw_text(e["category"][:10], 46 * cw, y, 16, rowc, bold)
+            # ratings + tag sit on the right; all measured so they never collide with
+            # the (scaled) category column or each other at LARGE / XL
+            tagx = (w - b.measure(tag, 14) - 8) if tag else (w - 8)
+            if tag:
+                b.draw_text(tag, tagx, y + 1, 14, col, True)
             rt = self._ratings.get(e["id"])
             if rt:
-                b.draw_text("%d bananas" % rt["banana"], 620, y + 1, 14, "warn", True)
-                b.draw_text("%d peels" % rt["peel"], 740, y + 1, 14, "dim", False)
-            if tag:
-                b.draw_text(tag, w - b.measure(tag, 14) - 8, y + 1, 14, col, True)
-            y += 26
+                ban = "%d bananas" % rt["banana"]; peel = "%d peels" % rt["peel"]
+                bx = 58 * cw
+                pxx = bx + b.measure(ban + "  ", 14)
+                if pxx + b.measure(peel, 14) <= tagx - 10:
+                    b.draw_text(ban, bx, y + 1, 14, "warn", True)
+                    b.draw_text(peel, pxx, y + 1, 14, "dim", False)
+            y += rh
         if len(rows) > per_page:
             b.draw_text("%d-%d  [LEFT/RIGHT] page" % (top + 1, min(len(rows), top + per_page)),
                         0, y + 2, 13, "dim", False)
         if rows:
             e = rows[self._sel]
-            y = h - 132
-            b.draw_line(0, y - 8, w, y - 8, "edge", 1)
-            b.draw_text(e["description"] or "(no description)", 0, y, 15, "txt", False)
+            b.draw_line(0, _desc_y - 8, w, _desc_y - 8, "edge", 1)
+            b.draw_text(self._clip(b, e["description"] or "(no description)", 15, w - 8), 0, _desc_y, 15, "txt", False)
             perms = ", ".join(e["permissions"]) or "none"
-            b.draw_text("asks for: %s" % perms, 0, y + 24, 14, "warn" if e["permissions"] else "success", False)
-            b.draw_text("[ENTER] full details, source and checksum", 0, y + 46, 14, "dim", False)
-        b.draw_text(self._msg, 0, h - 52, 15, self._msg_col, True)
+            b.draw_text(self._clip(b, "asks for: %s" % perms, 14, w - 8), 0, _asks_y, 14,
+                        "warn" if e["permissions"] else "success", False)
+            b.draw_text("[ENTER] full details, source and checksum", 0, _hint_y, 14, "dim", False)
+        _mlines = self._wrap_w(b, self._msg, 15, w - 8)[:2]   # the red line wraps, never runs off-screen
+        if len(_mlines) > 1:
+            b.draw_text(_mlines[0], 0, _msg_y1, 15, self._msg_col, True)
+        b.draw_text(_mlines[-1] if _mlines else "", 0, _msg_y, 15, self._msg_col, True)
         if self._searching:
             keys = "type to search   [ENTER] done   [BACKSPACE] delete / leave search"
         else:

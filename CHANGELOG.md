@@ -12,6 +12,22 @@ minor versions.
 
 ---
 
+## [0.12.1] — 2026-11-29
+
+Bigger text everywhere, and the Extras hub works without any manual step.
+
+### Added
+
+- **SYSTEM > Text size** (hotkey **t**): NORMAL / LARGE / XL, applied live and saved per device in `~/.wdgo/ui.json`. **LARGE is the new default.** The `WDGO_UISCALE` environment variable still overrides it.
+
+### Changed
+
+- Every screen lays out by the chosen text size: the map HUD, status bar and terminal, the TAB menu, the Extras hub (list, details card, wrapped messages), the Multi-Card Monitor, captured data, scan results, mesh chat, the quit dialog and the other modals no longer overlap or run off-screen.
+
+### Fixed
+
+- Extras hub: on an install updated with *Update Game* / `git pull`, the hub now creates its unprivileged `wdgo-hub` system account by itself on first use (no password, no login, no home folder) instead of showing a red "needs the system account" line.
+
 ## [0.12.0] — 2026-11-29
 
 This release turns the Multi-Card Monitor into a working (still experimental) feature: several USB Wi-Fi cards at once, a band split between them, access-point observations to the wardrive and switching cards while it runs. Menus and the update window are easier to read.
