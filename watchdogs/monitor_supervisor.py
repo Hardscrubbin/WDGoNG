@@ -165,6 +165,17 @@ class Sys:
                 out.append((int(d), [a for a in raw.split("\0") if a]))
         return out
 
+    def proc_stat(self, pid: int) -> tuple:
+        """('ok', text) | ('gone', '') when the process CERTAINLY does not exist |
+        ('unknown', '') on any other error (EACCES, EIO ...)."""
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                return "ok", f.read()
+        except (FileNotFoundError, ProcessLookupError):
+            return "gone", ""
+        except (OSError, ValueError):
+            return "unknown", ""
+
     def proc_uid(self, pid: int) -> int:
         """Owner of a process, -1 when unknown."""
         try:
@@ -530,17 +541,25 @@ def _daemon_on(s: Sys, iface: str) -> str:
         # hostapd's configuration files are its positional arguments (any name). Only
         # a ROOT hostapd's config is read, only as a small regular file at an
         # absolute path; whatever cannot be decided counts as "in use" (fail closed)
-        skip = False
+        confs, nxt = [], None
         for a in argv[1:]:
-            if skip:
-                skip = False
+            if nxt is not None:                  # the value of the previous option
+                if nxt == "-b":
+                    confs.append(a.split(":", 1)[1] if ":" in a else "")   # -b phy:config
+                nxt = None
                 continue
-            if a in _HOSTAPD_VALUE_OPTS:
-                skip = True
+            if a.startswith("-") and len(a) >= 2:
+                opt = a[:2]
+                if opt in _HOSTAPD_VALUE_OPTS:
+                    if len(a) > 2:               # value attached (-bphy0:/x.conf, -P/run/x)
+                        if opt == "-b":
+                            confs.append(a[2:].split(":", 1)[1] if ":" in a else "")
+                    else:
+                        nxt = opt
                 continue
-            if a.startswith("-"):
-                continue
-            conf = (s.read_conf(a) if os.path.isabs(a) and s.proc_uid(pid) == 0 else None)
+            confs.append(a)                      # a positional = a configuration file
+        for a in confs:
+            conf = (s.read_conf(a) if a and os.path.isabs(a) and s.proc_uid(pid) == 0 else None)
             if conf is None:
                 return "%s (config %s not readable)" % (prog, os.path.basename(a))
             if re.search(r"^\s*(interface|bridge)\s*=\s*%s\s*$" % re.escape(iface), conf, re.M):
@@ -549,7 +568,7 @@ def _daemon_on(s: Sys, iface: str) -> str:
 
 
 # hostapd options that take a value (the value is not a config file)
-_HOSTAPD_VALUE_OPTS = {"-P", "-f", "-e", "-g", "-G", "-i", "-b", "-r", "-z", "-S"}
+_HOSTAPD_VALUE_OPTS = {"-P", "-f", "-e", "-g", "-G", "-i", "-b", "-u", "-r", "-z"}
 
 
 def _rfkill_blocked(s: Sys, phy: str) -> bool:
@@ -1564,11 +1583,15 @@ def reap_orphans(s: Sys = None, run_dir: str = RUN_DIR, grace_s: float = 30.0) -
 
 
 def _proc_is(s: Sys, pid: int, start: str) -> str:
-    """'same' (that very process runs), 'gone' (no such pid, or the pid is another
-    process now) or 'unknown' (it could not be read - never taken as gone)."""
-    if not s.exists("/proc/%d" % pid):
+    """'same' (that very process runs), 'gone' (CONFIRMED: no such process, or the
+    pid is another process now) or 'unknown' (any read error - never taken as gone)."""
+    state, raw = s.proc_stat(pid)
+    if state == "gone":
         return "gone"
-    now = proc_start(s, pid)
+    if state != "ok" or ")" not in raw:
+        return "unknown"
+    fields = raw.rsplit(")", 1)[1].split()
+    now = fields[19] if len(fields) > 19 else ""
     if not now:
         return "unknown"
     return "same" if now == start else "gone"
