@@ -1,7 +1,7 @@
 """Multi-card M3: the supervisor's receive side - one filtered AF_PACKET socket
 per monitor card, read between channel hops, turned into AP observations.
 
-Rules (design v5, reviewed):
+Rules:
   * the process is made non-dumpable (and its memory locked if swap is on disk)
     BEFORE any receive socket exists - a core dump or swapped page could
     otherwise hold a frame with a client address; no hardening = no receive;

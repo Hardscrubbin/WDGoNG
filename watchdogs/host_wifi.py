@@ -196,8 +196,11 @@ class HostWifi:
                 # a killed `iw scan` does not end the kernel scan: abort it and give
                 # it a moment before the card counts as free again
                 try:
-                    subprocess.run(["iw", "dev", self.iface, "scan", "abort"],
-                                   capture_output=True, timeout=5)
+                    iw = next((p for p in ("/usr/sbin/iw", "/sbin/iw", "/usr/bin/iw", "/bin/iw")
+                               if os.access(p, os.X_OK)), "")
+                    if iw:                           # trusted path only (we may run as root)
+                        subprocess.run([iw, "dev", self.iface, "scan", "abort"], capture_output=True,
+                                       timeout=5, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
                 except (OSError, subprocess.SubprocessError):
                     pass
                 time.sleep(1.0)

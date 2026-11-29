@@ -133,7 +133,7 @@ class RadioArbiter:
             p = _path()
             try:
                 os.makedirs(os.path.dirname(p), exist_ok=True)
-                lfd = os.open(p + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+                lfd = os.open(p + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
                 try:
                     fcntl.flock(lfd, fcntl.LOCK_EX)
                     try:
@@ -155,12 +155,20 @@ class RadioArbiter:
                             disk["host_card"] = hc
                         else:
                             disk.pop("host_card", None)
-                    tmp = "%s.%d.tmp" % (p, os.getpid())
-                    with open(tmp, "w", encoding="utf-8") as f:
-                        json.dump(disk, f)
-                        f.flush()
-                        os.fsync(f.fileno())
-                    os.replace(tmp, p)
+                    import tempfile          # a NEW private file (O_EXCL, 0600): never a link
+                    tfd, tmp = tempfile.mkstemp(prefix=".radio.", suffix=".tmp", dir=os.path.dirname(p))
+                    try:
+                        with os.fdopen(tfd, "w", encoding="utf-8") as f:
+                            json.dump(disk, f)
+                            f.flush()
+                            os.fsync(f.fileno())
+                        os.replace(tmp, p)
+                    except BaseException:
+                        try:
+                            os.unlink(tmp)
+                        except OSError:
+                            pass
+                        raise
                     try:                         # the rename itself survives a power cut
                         dfd = os.open(os.path.dirname(p), os.O_RDONLY)
                         try:

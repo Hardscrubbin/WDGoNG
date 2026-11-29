@@ -42,6 +42,7 @@ import os
 import queue
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -155,10 +156,38 @@ class Sys:
         for d in self.listdir("/proc"):
             if not d.isdigit():
                 continue
-            raw = self.read("/proc/%s/cmdline" % d)
+            try:
+                with open("/proc/%s/cmdline" % d, "rb") as f:
+                    raw = f.read(65536).decode("utf-8", "replace")
+            except OSError:
+                continue
             if raw:
                 out.append((int(d), [a for a in raw.split("\0") if a]))
         return out
+
+    def proc_uid(self, pid: int) -> int:
+        """Owner of a process, -1 when unknown."""
+        try:
+            return os.stat("/proc/%d" % pid).st_uid
+        except OSError:
+            return -1
+
+    def read_conf(self, path: str, limit: int = 65536):
+        """A small REGULAR file's text (never a FIFO / device / symlink, never more
+        than `limit` bytes), None otherwise - for config paths other processes name."""
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, "O_NOCTTY", 0))
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+                return None
+            return os.read(fd, limit).decode("utf-8", "replace")
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
 
     def sleep(self, s: float) -> None:
         time.sleep(s)
@@ -487,7 +516,7 @@ def iface_in_use(s: Sys, iface: str, ll_route_ok: bool = True) -> str:
 
 def _daemon_on(s: Sys, iface: str) -> str:
     """A process that manages `iface` outside NetworkManager, or ''."""
-    for _pid, argv in s.proc_cmdlines():
+    for pid, argv in s.proc_cmdlines():
         prog = os.path.basename(argv[0]) if argv else ""
         if prog in FOREIGN_MANAGERS:
             return prog
@@ -496,8 +525,10 @@ def _daemon_on(s: Sys, iface: str) -> str:
         for i, a in enumerate(argv):
             if a == "-i" + iface or (a == "-i" and i + 1 < len(argv) and argv[i + 1] == iface):
                 return prog
-            if prog == "hostapd" and a.endswith(".conf"):
-                conf = s.read(a) or ""
+            if prog == "hostapd" and a.endswith(".conf") and s.proc_uid(pid) == 0:
+                # only a ROOT hostapd's config, and only a small regular file (a
+                # user process can name any path in its own argv)
+                conf = s.read_conf(a) or ""
                 if re.search(r"^\s*(interface|bridge)\s*=\s*%s\s*$" % re.escape(iface), conf, re.M):
                     return prog
     return ""
@@ -632,11 +663,41 @@ def snapshot(s: Sys, card: dict) -> dict:
 # journal + locks
 # --------------------------------------------------------------------------- #
 def ensure_run_dir(run_dir: str = RUN_DIR) -> None:
-    os.makedirs(run_dir, mode=0o700, exist_ok=True)
+    """Create the radio state directory (0700) and make sure it can be trusted:
+    raises OSError when it (or its parent) is a symlink, belongs to someone else
+    or can be written by others."""
+    parent = os.path.dirname(run_dir.rstrip("/"))
+    os.makedirs(parent, mode=0o755, exist_ok=True)
     try:
-        os.chmod(run_dir, 0o700)
-    except OSError:
+        os.mkdir(run_dir, 0o700)
+    except FileExistsError:
         pass
+    check_run_dir(run_dir)
+
+
+_REAL_EUID = os.geteuid                  # the real call (tests may stub os.geteuid to fake root)
+
+
+def check_run_dir(run_dir: str = RUN_DIR) -> None:
+    """Raise OSError unless `run_dir` is a real directory (not a symlink) owned by
+    us and closed to group / others, inside a parent that is a real directory
+    owned by us or root and not writable by others (sticky root dirs allowed)."""
+    me = _REAL_EUID()
+    parent = os.path.dirname(run_dir.rstrip("/")) or "/"
+    pst = os.lstat(parent)
+    if not stat.S_ISDIR(pst.st_mode):
+        raise OSError(errno.ENOTDIR, "%s is not a plain directory" % parent)
+    if pst.st_uid not in (me, 0):
+        raise OSError(errno.EPERM, "%s belongs to another user" % parent)
+    if pst.st_mode & 0o022 and not (pst.st_mode & stat.S_ISVTX and pst.st_uid == 0):
+        raise OSError(errno.EPERM, "%s can be written by others" % parent)
+    st = os.lstat(run_dir)
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(errno.ENOTDIR, "%s is not a plain directory" % run_dir)
+    if st.st_uid != me:
+        raise OSError(errno.EPERM, "%s belongs to another user" % run_dir)
+    if st.st_mode & 0o077:
+        os.chmod(run_dir, 0o700)             # ours and a real directory (checked above)
 
 
 def _safe_phy(phy: str) -> str:
@@ -1333,6 +1394,10 @@ def recover_orphans(s: Sys = None, run_dir: str = RUN_DIR, results: dict = None)
     res = results if results is not None else {}
     if not os.path.isdir(run_dir):
         return notes
+    try:
+        check_run_dir(run_dir)
+    except OSError as e:                     # never act on a directory others could fill
+        return ["radio state directory not trusted (%s) - recovery skipped" % (e.strerror or e)]
     bid = boot_id(s)
     if not bid:
         return ["boot id unreadable - radio recovery postponed"]
@@ -1437,6 +1502,11 @@ def reap_orphans(s: Sys = None, run_dir: str = RUN_DIR, grace_s: float = 30.0) -
     can be restored (call recover_orphans() afterwards). Returns notes."""
     s = s or Sys()
     notes, end = [], time.monotonic() + grace_s
+    try:
+        if os.path.isdir(run_dir):
+            check_run_dir(run_dir)
+    except OSError as e:
+        return ["radio state directory not trusted (%s) - nothing ended" % (e.strerror or e)]
     while True:
         wedged = []
         for phy in pending_journals(run_dir):
@@ -1445,22 +1515,55 @@ def reap_orphans(s: Sys = None, run_dir: str = RUN_DIR, grace_s: float = 30.0) -
                     d = json.load(f)
             except (OSError, ValueError):
                 continue
-            pid, gpid = int(d.get("sup_pid") or 0), int(d.get("game_pid") or 0)
-            alive = pid and pid != os.getpid() and proc_start(s, pid) == d.get("sup_start")
-            game_alive = gpid and proc_start(s, gpid) == d.get("game_start")
+            if not isinstance(d, dict) or d.get("boot_id") != boot_id(s):
+                continue                     # not this boot / not a journal: never signal from it
+            try:
+                pid, gpid = int(d.get("sup_pid") or 0), int(d.get("game_pid") or 0)
+            except (TypeError, ValueError):
+                continue
+            start = str(d.get("sup_start") or "")
+            alive = pid > 1 and pid != os.getpid() and start and proc_start(s, pid) == start
+            game_alive = gpid > 1 and d.get("game_start") and proc_start(s, gpid) == d.get("game_start")
             if alive and not game_alive:
-                wedged.append((phy, pid))
+                wedged.append((phy, pid, start))
         if not wedged:
             return notes
         if time.monotonic() >= end:
-            for phy, pid in wedged:
-                try:
-                    os.kill(pid, signal.SIGKILL)
+            for phy, pid, start in wedged:
+                if _kill_exact(s, pid, start):
                     notes.append("%s: ended a hung radio supervisor (pid %d)" % (phy, pid))
-                except OSError:
-                    pass
             return notes
         time.sleep(1.0)
+
+
+def _kill_exact(s: Sys, pid: int, start: str) -> bool:
+    """SIGKILL exactly the process (pid, start time): through a pidfd when the
+    system has one (no pid-reuse race), re-checking the start time first."""
+    if pid <= 1 or not start:
+        return False
+    pidfd_open = getattr(os, "pidfd_open", None)
+    send = getattr(signal, "pidfd_send_signal", None)
+    if pidfd_open and send:
+        try:
+            fd = pidfd_open(pid)
+        except OSError:
+            return False
+        try:
+            if proc_start(s, pid) != start:      # the pid now names another process
+                return False
+            send(fd, signal.SIGKILL)
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+    if proc_start(s, pid) != start:
+        return False
+    try:
+        os.kill(pid, signal.SIGKILL)
+        return True
+    except OSError:
+        return False
 
 
 def pending_journals(run_dir: str = RUN_DIR) -> list:

@@ -1806,13 +1806,14 @@ class Backend:
     @staticmethod
     def _throttled():
         """vcgencmd get_throttled as an int, None when not available."""
-        import shutil
         import subprocess
-        exe = shutil.which("vcgencmd") or ("/usr/bin/vcgencmd" if os.path.exists("/usr/bin/vcgencmd") else "")
+        exe = next((p for p in ("/usr/bin/vcgencmd", "/usr/sbin/vcgencmd", "/bin/vcgencmd", "/opt/vc/bin/vcgencmd")
+                    if os.access(p, os.X_OK)), "")   # trusted dirs only, never $PATH (we run as root)
         if not exe:
             return None
         try:
-            r = subprocess.run([exe, "get_throttled"], capture_output=True, text=True, timeout=2)
+            r = subprocess.run([exe, "get_throttled"], capture_output=True, text=True, timeout=2,
+                               env={"PATH": "/usr/bin:/usr/sbin:/bin", "LC_ALL": "C"})
             m = re.search(r"throttled=(0x[0-9a-fA-F]+)", r.stdout or "")
             return int(m.group(1), 16) if m else None
         except (OSError, subprocess.SubprocessError, ValueError):
