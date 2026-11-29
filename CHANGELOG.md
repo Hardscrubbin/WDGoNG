@@ -31,6 +31,14 @@ This release turns the Multi-Card Monitor into a working (still experimental) fe
 - Larger text in the TAB menu and in the update window; the changelog in the update window wraps to the screen width and scrolls with UP/DOWN.
 - Map HUD readability: overlays get dark backings, status chips no longer run under the profile badge, mode tags stay readable over map labels, the zoom and cluster hints are brighter.
 
+### Fixed
+
+- Extras hub: the unprivileged `wdgo-hub` system account it downloads with is now created by `setup.sh`; on an install updated with `git pull`, press **[A]** twice in the hub screen to create it (it used to show only a red "needs the system account" line and an empty list).
+
+### Security
+
+- The root-side multi-card code trusts its state directory only when it is root-owned and closed to others, reads other processes' configuration only safely (and treats anything undecidable as "card in use"), ends a hung helper only through a verified process handle, writes `radio.json` privately and atomically, and runs system tools from system directories only.
+
 ### Removed
 
 - The static `LoRa:IDLE` text in the status bar (the header shows the real LoRa state) and the duplicate `[TAB] MENU` overlay.
