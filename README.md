@@ -411,10 +411,61 @@ choose which radio serves what, or let `auto` keep the ESP32 as primary.
 ### System — SYSTEM
 
 Hardware toggles (**GPS / LoRa / SDR / USB** power rails), **Radio (WiFi card)** matrix,
-**Multi-Card Monitor** (preview of a passive multi-card Wi-Fi scan plan: cards, channels, coverage),
+**Multi-Card Monitor** (experimental: cards, channels, coverage, plus a test mode, see below),
 **Whitelist** (ignore your own MACs), **Reboot ESP32**, **Flash ESP32**, **Update Game**,
 **Backup / Restore Data**, **Session Data** (browse/delete loot sessions), **Captured Data**
 (Evil Twin / portal credential history), **Upload WPA-SEC / WiGLE**.
+
+**Multi-Card Monitor test mode (experimental).** Pick supported USB cards (MT7921AU, RTL8812AU)
+with **SPACE**, press **S** and confirm with **Y**. The game puts them into monitor mode and hops
+the planned channels. Nothing is sent. Without **W** nothing is captured either.
+- **While it runs.** The test keeps running after **ESC** (the status bar shows `MON:TEST`).
+  **S** on that screen, **S** on the map (STOP) and quitting all stop it and restore the cards.
+  The screen then shows the result of the test until **R** or the next start.
+- **Which cards it takes.** Only the cards you pick, and only when they are idle: no address,
+  no route, no connection, not in use by NetworkManager or another Wi-Fi tool. The card that
+  carries your internet is never touched. If a spare card is refused because it is "in use"
+  (e.g. it joined a known network by itself), disconnect it first: `nmcli device disconnect wlan1`.
+- **Putting the cards back.** A separate supervisor process owns the cards. It puts each one
+  back exactly as it found it on **S**, on quit (every quit mode) and if the game crashes. If
+  both the game and the supervisor die, the next game start restores the cards from a journal
+  in `/run/watchdogs-ng/radio/`.
+- **Running the game as a systemd service.** Add a recovery step for the case where both
+  processes are killed:
+  `ExecStopPost=/path/to/.venv/bin/python3 -I -c "import sys; sys.path.insert(0, '/path/to/game'); from watchdogs.monitor_supervisor import main; sys.exit(main(['--recover']))"`.
+- **A card with no driver.** It shows as **NO DRIVER**. For a supported model, press **D** to
+  load the matching in-kernel driver until the next reboot (for example `rtw88_8812au`). No
+  system file is changed, and the game never unloads it. The load is refused when it would
+  also give a driver to another card (unplug that one first).
+- **Channels.** The test mode tunes only standard 20 MHz channels. DFS and no-IR channels are
+  left out.
+- **Saving access points to the wardrive (W).** Press **W** before **S** to also save the
+  access points the cards hear. Only their own announcements count (beacons and probe
+  responses): BSSID, network name, security type, frequency and signal. Each one gets the GPS
+  position of the moment it was heard; without a fix the row is saved without a position, as
+  in any wardrive. Rows go to the normal `wardriving.csv` of the loot session (one row per
+  access point). The game never keeps client addresses or raw frames, and the receiving
+  process cannot write a core dump. When swap can reach a disk (also zram with writeback),
+  the process locks its memory, and if it cannot, nothing is received. The choice is fixed
+  while a test runs.
+- **Several cards: band pins (P).** **P** pins a card to 2.4 or 5 GHz. Cards pinned to the
+  same band share it in blocks (two cards on 2.4 GHz get channels 1-7 and 8-13), at most 4
+  per band. Cards without a pin share the rest automatically.
+- **Preferred card and switching.** A one-card test that runs makes that card the
+  **PREFERRED** host card (also used by the normal host Wi-Fi scan); **X** forgets it. While a
+  test runs you can pick another set with **SPACE** / **P** and press **ENTER** to switch:
+  the old cards are put back first, then the new set starts and the wardrive session goes on.
+  **R** re-reads the card list, also while a test runs.
+- **Power.** The uConsole powers USB cards from its battery. Two or more cards (and plugging
+  a card in while it runs) can drop the voltage and reset it. Use a powered USB hub for
+  several cards. The game warns before starting 2+ cards and refuses while the board reports
+  under-voltage.
+- **Known limitations.** Two cards that are identical clones (same USB id, MAC and serial)
+  cannot be told apart: a pick made while both are plugged in stays tied to that USB port.
+  If the supervisor itself dies in the middle of a switch, the switch can wait until its time
+  limit before giving up (the cards are still restored). The automatic channel split can
+  leave a card without a channel in rare sets of cards with very narrow, different channel
+  lists - pin bands with **P** in that case.
 
 ---
 

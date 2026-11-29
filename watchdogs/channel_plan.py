@@ -84,6 +84,57 @@ def _requested(cards, band):
     return sorted((want | enabled) - (listed - enabled))
 
 
+MAX_PIN_GROUP = 4                       # cards pinned to the SAME band at most
+
+
+def band_pins(cards, modes):
+    """Turn per-card band pins into the {phy: [channel numbers]} pins split_plan()
+    wants. `cards` = tune_cards() output (in the order the player sees them),
+    `modes` = {phy: "2.4" | "5"}. Cards pinned to the same band SHARE it in
+    contiguous blocks: L = sorted channels of that band any card of the group can
+    tune; L is cut into one contiguous run per card (runs of L, not of channel
+    numbers) so that every card can tune all of its run. Choice: the smallest
+    largest run; a tie goes to the earlier card order, then to the longer earlier
+    run (2 x 1-13 -> 1-7 / 8-13). Returns (pins, issues); a group with no such
+    split, an empty band or more than MAX_PIN_GROUP cards is left out with a reason."""
+    import itertools
+    by_phy = {c["phy"]: c for c in cards}
+    pins, issues = {}, []
+    for band, key in ((BAND_24, "band24"), (BAND_5, "band5")):
+        group = [c["phy"] for c in cards if modes.get(c["phy"]) == band]
+        if not group:
+            continue
+        if len(group) > MAX_PIN_GROUP:
+            issues.append("%d cards pinned to %s GHz - at most %d" % (len(group), band, MAX_PIN_GROUP))
+            continue
+        cap = {p: {ch["number"] for ch in by_phy[p].get(key, [])} for p in group}
+        empty = [p for p in group if not cap[p]]
+        if empty:
+            issues.append("%s: no %s GHz channel to pin" % (", ".join(empty), band))
+            continue
+        L = sorted(set().union(*cap.values()))
+        k = len(group)
+        if len(L) < k:
+            issues.append("%s GHz has %d channel(s) for %d pinned cards" % (band, len(L), k))
+            continue
+        best = None                          # (max_run, perm_index, -lengths) -> assignment
+        for pi, perm in enumerate(itertools.permutations(group)):
+            for cuts in itertools.combinations(range(1, len(L)), k - 1):
+                bounds = (0,) + cuts + (len(L),)
+                runs = [L[bounds[i]:bounds[i + 1]] for i in range(k)]
+                if not all(set(r) <= cap[p] for p, r in zip(perm, runs)):
+                    continue
+                score = (max(len(r) for r in runs), pi, tuple(-len(r) for r in runs))
+                if best is None or score < best[0]:
+                    best = (score, dict(zip(perm, runs)))
+        if best is None:
+            issues.append("%s GHz: no contiguous split for %s - unpin a card or change bands"
+                          % (band, ", ".join(group)))
+            continue
+        pins.update(best[1])
+    return pins, issues
+
+
 def split_plan(cards, band=BAND_BOTH, dwell_ms=DEFAULT_DWELL_MS, pins=None):
     """Compute a monitor plan. Returns:
       {band, dwell_ms, per_card:{phy:{channels:[n], cycle_ms}}, covered:[n],
@@ -164,3 +215,42 @@ def split_plan(cards, band=BAND_BOTH, dwell_ms=DEFAULT_DWELL_MS, pins=None):
         "unassignable": sorted(set(req) - assigned),
         "pin_issues": issues,
     }
+
+
+# --------------------------------------------------------------------------- #
+# M2: the channels a card may actually be TUNED to in this release. Stricter than
+# the preview: only standard 20 MHz Wi-Fi channels, nothing marked DFS, no-IR or
+# disabled, integer MHz in the 2.4 / 5 GHz Wi-Fi ranges.
+# --------------------------------------------------------------------------- #
+def tunable(ch) -> bool:
+    try:
+        mhz = int(round(float(ch.get("freq_mhz", 0))))
+    except (TypeError, ValueError):
+        return False
+    n = ch.get("number")
+    if ch.get("disabled") or ch.get("dfs") or ch.get("no_ir"):
+        return False
+    if ch.get("band") == 1:
+        return n in STANDARD_24 and 2400 <= mhz <= 2500
+    if ch.get("band") == 2:
+        return n in STANDARD_5 and 5150 <= mhz <= 5895
+    return False
+
+
+def tune_cards(cards):
+    """Copies of `cards` whose band24/band5 hold only tunable() channels."""
+    out = []
+    for c in cards:
+        c2 = dict(c)
+        c2["band24"] = [ch for ch in c.get("band24", []) if tunable(ch)]
+        c2["band5"] = [ch for ch in c.get("band5", []) if tunable(ch)]
+        out.append(c2)
+    return out
+
+
+def freqs_for(card, numbers) -> list:
+    """Integer MHz, in plan order, of `numbers` on `card` (tunable channels only)."""
+    by_num = {ch["number"]: int(round(float(ch["freq_mhz"])))
+              for ch in card.get("band24", []) + card.get("band5", []) if tunable(ch)}
+    return [by_num[n] for n in numbers if n in by_num]
+

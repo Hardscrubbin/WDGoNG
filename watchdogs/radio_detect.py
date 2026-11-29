@@ -102,6 +102,8 @@ def host_wifi_ifaces() -> list:
     usb = _usb_monitor_ids()
     for path in sorted(glob.glob("/sys/class/net/*")):
         iface = os.path.basename(path)
+        if iface.startswith("wdgm"):
+            continue                    # the multi-card monitor's own interface, not a card
         if iface == "lo" or not os.path.isdir(os.path.join(path, "wireless")) \
                 and not os.path.exists(os.path.join(path, "phy80211")):
             continue
@@ -170,12 +172,27 @@ def _phy_usb_port(phy: str) -> str:
     return ports[-1] if ports else ""
 
 
+def _phy_mac(phy: str) -> str:
+    """The phy's permanent MAC - with the phy name it identifies the card."""
+    try:
+        return open("/sys/class/ieee80211/%s/macaddress" % phy).read().strip().lower()
+    except OSError:
+        return ""
+
+
 def _phy_usb_id(phy: str) -> str:
     """'vvvv:pppp' of the phy's USB device, lower-case; '' when not on USB."""
     v, p = _phy_sysfs(phy, "idVendor"), _phy_sysfs(phy, "idProduct")
     if not (v and p):                  # device/ is the USB interface (1-1.2:1.3): ids are one up
         v, p = _phy_sysfs(phy, "../idVendor"), _phy_sysfs(phy, "../idProduct")
     return ("%s:%s" % (v, p)).lower() if v and p else ""
+
+
+def _phy_usb_serial(phy: str) -> str:
+    """The USB device's `serial` string ('' when none). Cheap clones often share one,
+    so it is never an identity on its own (see radio_arbiter.match_host)."""
+    v = _phy_sysfs(phy, "serial") or _phy_sysfs(phy, "../serial")
+    return "".join(ch for ch in v if ch.isprintable())[:64]
 
 
 # one channel line of `iw phy info`, e.g. "* 5180 MHz [36] (23.0 dBm) (radar detection)"
@@ -196,6 +213,8 @@ _RTL8812AU_IDS = (   # Realtek reference ids + OEM boards built on the RTL8812AU
     "2019:ab32", "07b8:8812", "0789:016e", "0df6:0074", "2604:0012", "20f4:805b",
     "0e66:0022", "0e66:0023", "1058:0632", "1740:0100", "0586:3426", "148f:9097",
     "04bb:0952", "056e:4007", "056e:400b", "056e:400d")
+# [D] is offered only for models the test can then use (they are in _QUALIFIED)
+_LOADABLE_MODELS = {"RTL8812AU", "MT7921AU"}
 _DRIVERLESS_HINT = {
     **{i: ("RTL8812AU", "rtw88_8812au") for i in _RTL8812AU_IDS},
     "0bda:a811": ("RTL8811AU", "rtw88_8821au"), "0bda:0811": ("RTL8811AU", "rtw88_8821au"),
@@ -308,10 +327,12 @@ def driverless_cards(usbdir: str = "/sys/bus/usb/devices", confdir: str = "/etc/
             continue                                       # a driver has it -> it is a normal card
         model, module = hint
         bl = _blacklisted(module, confdir)
-        why = ("no driver - %s blacklisted (modprobe.d/%s); load: sudo modprobe %s"
-               % (module, os.path.basename(bl)[:40], module) if bl
-               else "no driver loaded - try: sudo modprobe %s" % module)
+        can_load = model in _LOADABLE_MODELS        # the test can use it once it has a driver
+        why = ("no driver (%s%s) - press [D] to load it" % (module, ", blacklisted" if bl else "")
+               if can_load else
+               "no driver (%s) - this model is not supported by the test yet" % module)
         out.append({"phy": "usb:" + base, "iface": "-", "ifaces": [], "driver": "",
+                    "driver_module": module, "can_load": can_load,
                     "usb": True, "usb_port": base, "usb_id": "%s:%s" % (vid, pid),
                     "model": model, "qualified": False, "monitor": False, "up": False,
                     "internet": False, "excluded": why, "channels": [], "band24": [], "band5": []})
@@ -336,7 +357,9 @@ def monitor_cards() -> list:
             qual = _QUALIFIED.get((h["driver"] or "").lower(), "")
             card = by_phy[phy] = {
                 "phy": phy, "iface": h["iface"], "ifaces": [], "driver": h["driver"],
+                "mac": _phy_mac(phy),
                 "usb": h["usb"], "usb_port": _phy_usb_port(phy), "usb_id": _phy_usb_id(phy),
+                "usb_serial": _phy_usb_serial(phy),
                 "model": qual or (h["driver"] or "unknown"), "qualified": bool(qual),
                 "monitor": True, "up": False, "internet": False, "excluded": ""}
         card["ifaces"].append(h["iface"])

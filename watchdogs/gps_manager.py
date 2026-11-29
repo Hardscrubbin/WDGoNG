@@ -1,5 +1,6 @@
 """GPS receiver — NMEA parser for UART/USB GPS modules."""
 
+import collections
 import glob
 import logging
 import os
@@ -77,6 +78,11 @@ class GpsManager:
         # time.monotonic() of the last VALID fix; 0.0 = never had one. Monotonic
         # so it is immune to NTP/system clock jumps.
         self._fix_monotonic = 0.0
+        # every new fix and every loss, timed when it was PARSED (or the port failed):
+        # (seq, monotonic, (lat, lon, alt, hdop) | None) - the multi-card monitor's
+        # history copies these, so no change between two of its looks is missed
+        self._fix_events = collections.deque(maxlen=512)
+        self._fix_event_seq = 0
         self._last_device: Optional[str] = None   # the port that opened last time
 
     def reopen(self) -> bool:
@@ -93,9 +99,24 @@ class GpsManager:
     def available(self) -> bool:
         return self._available
 
+    def _fix_event(self, pos, t: float) -> None:
+        self._fix_event_seq += 1
+        self._fix_events.append((self._fix_event_seq, t, pos))
+
+    def fix_events(self, after_seq: int) -> list:
+        """Fix / loss events newer than `after_seq`, oldest first."""
+        return [e for e in self._fix_events if e[0] > after_seq]
+
     def _mark_fix_time(self) -> None:
         """Record that a valid fix was just parsed (for staleness ageing)."""
         self._fix_monotonic = time.monotonic()
+        f = self.fix
+        self._fix_event((f.latitude, f.longitude, f.altitude, f.hdop), self._fix_monotonic)
+
+    def _set_valid(self, valid: bool) -> None:
+        if self.fix.valid and not valid:
+            self._fix_event(None, time.monotonic())   # the moment the parser saw the loss
+        self.fix.valid = valid
 
     def fix_age(self) -> float:
         """Seconds since the last valid fix (inf if there has never been one)."""
@@ -118,6 +139,8 @@ class GpsManager:
         trustworthy and must not be reused for the rest of the drive."""
         log.info("GPS invalidated (%s) — position dropped, port closed for reopen",
                  reason)
+        if self.fix.valid:
+            self._fix_event(None, time.monotonic())   # the moment the port failed
         self.fix.valid = False
         self._fix_monotonic = 0.0
         self._available = False
@@ -226,6 +249,10 @@ class GpsManager:
         return None
 
     def close(self) -> None:
+        if self._available and self.fix.valid:
+            # switched off: from now on there is no position (the fix fields stay
+            # for whoever shows the last known spot; has_valid_fix is False anyway)
+            self._fix_event(None, time.monotonic())
         if self._conn:
             try:
                 self._conn.close()
@@ -333,7 +360,7 @@ class GpsManager:
                 return
         # Commit atomically now that the measurement validated.
         self.fix.fix_quality = quality
-        self.fix.valid = valid
+        self._set_valid(valid)
         if p[1]:
             self.fix.timestamp = p[1]
         try:
@@ -385,7 +412,7 @@ class GpsManager:
                     course = None
                 if course is not None and not (0.0 <= course <= 360.0):
                     course = None
-        self.fix.valid = valid
+        self._set_valid(valid)
         if p[1]:
             self.fix.timestamp = p[1]
         if valid:

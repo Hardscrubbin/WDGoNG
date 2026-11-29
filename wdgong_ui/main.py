@@ -31,7 +31,7 @@ try:
     from watchdogs.basemap import Basemap, lonlat_to_tile, tile_corner
 except Exception:
     Basemap = None
-from watchdogs import channel_plan as chplan   # M1 passive multi-card monitor PLAN (pure math, no radio)
+from watchdogs import channel_plan as chplan   # passive multi-card monitor channel plan (pure math, no radio)
 import wdgo_extras   # EXTRAS platform — pure stdlib, no raylib (see docs/EXTRAS_spec.md)
 import wdgo_extras_hub   # EXTRAS hub client (signed index, checksum-verified installs)
 
@@ -106,7 +106,7 @@ TABS = [
         ("b", "USB",              "_toggle_usb",            "_usb_toggle",  None),
         ("w", "Whitelist",        "_whitelist",             "_wl_screen",   None),
         ("y", "Radio (WiFi card)","_radio_matrix",          "_radio_mx",    None),
-        ("m", "Multi-Card Monitor","_monitor_preview",      "_mon_preview", None),
+        ("m", "Multi-Card Monitor","_multicard_monitor",    "_multicard_mon", None),
         ("u", "Upload WPA-SEC",   "_wpasec_upload",         "_wpasec_up",   None),
         ("p", "Download WPA-SEC", "_wpasec_download",       "_wpasec_dl",   None),
         ("v", "Upload WiGLE",     "_wigle_upload",          "_wigle_up",    None),
@@ -178,7 +178,7 @@ MENU_DESC = {
     "USB": "Toggle the USB port power (AIO GPIO).",
     "Whitelist": "Edit the ignored-MAC whitelist.",
     "Radio (WiFi card)": "Pick ESP32 or a host AC1200 card per WiFi function (both connected).",
-    "Multi-Card Monitor": "PREVIEW (experimental): passive multi-card Wi-Fi scan plan. Shows cards + channel plan only, starts no listening.",
+    "Multi-Card Monitor": "TEST MODE (experimental): pick USB Wi-Fi cards, [S] then [Y] to confirm, and they go to monitor mode and hop channels. Nothing captured/sent; your internet card is untouched. The test keeps running after [ESC] (HUD shows MON:TEST); [S] on the map or SYSTEM > STOP ALL also stops it and restores the cards. [W] also saves access-point observations (from their beacons/probe responses) as wardrive rows (GPS-tagged); no raw frames are kept, nothing is transmitted, no client data. [P] pins a card to 2.4 or 5 GHz (cards pinned to the same band share it in blocks). [X] forgets the preferred host card; the preferred card is pre-picked and marked PREFERRED. [SPACE]/[P] edit the picked set even while a test runs, then [ENTER] switches the running cards without ending the wardrive.",
     "Upload WPA-SEC": "Upload handshakes to WPA-sec (cloud cracking).",
     "Download WPA-SEC": "Download cracked passwords from WPA-sec.",
     "Upload WiGLE": "Upload wardriving CSV to wigle.net (needs WDG_WIGLE_NAME + WDG_WIGLE_TOKEN).",
@@ -532,12 +532,28 @@ def main():
     wl_screen = False        # whitelist editor
     radio_screen = False     # radio matrix (ESP32 vs host WiFi card)
     radio_sel = 0
-    mon_screen = False       # M1 multi-card monitor PLAN PREVIEW (read-only, no listening)
+    mon_screen = False       # multi-card monitor test screen (pick cards, run the test)
     mon_cards = []           # cached monitor-capable card inventory (radio_detect.monitor_cards)
-    mon_band = chplan.BAND_BOTH  # which band the preview plan covers ("2.4"/"5"/"both")
-    mon_dwell = chplan.DEFAULT_DWELL_MS  # dwell time per channel in ms (preview only)
+    mon_band = chplan.BAND_BOTH  # which band the plan covers ("2.4"/"5"/"both")
+    mon_dwell = chplan.DEFAULT_DWELL_MS  # dwell time per channel in ms
     mon_scroll = 0           # first card row shown (more cards than fit on screen)
     mon_iw = True            # the `iw` tool is present (read at open / [R])
+    mon_sel = 0              # selection cursor over mon_cards (scroll follows it)
+    mon_inv_ver = -1         # version of the background inventory shown in mon_cards
+    mon_pick = set()         # chosen (phy, mac) cards to put in monitor mode
+    mon_pin_mode = {}        # phy -> pin band mode "2.4"/"5" ([P] cycles); absent = "auto"
+    mon_confirm = None       # pending Y/N confirm: ("start", None) | ("driver", (port, id))
+    mon_msg = ""             # transient hint/warning line shown on the screen
+    mon_msg_t = 0.0          # when mon_msg was set (fades after mon_msg_dur seconds)
+    mon_msg_col = WARN       # colour of the transient line (WARN / SUCCESS)
+    mon_msg_dur = 4.0        # how long the transient line stays (driver results last longer)
+    mon_drv_seq = -1         # last driver-load result seq shown (from monitor_driver_result)
+    mon_was_active = False   # test was active last frame (refresh the list on active -> idle)
+    mon_pin_key = {}         # phy -> full card identity when its pin was set (follows a re-plug)
+    mon_pin_parked = {}      # identity -> pin of a card that is not plugged in right now
+    mon_pick_bound = set()   # picks made while a twin shared the card's identity: bound to that plug
+    mon_prepick = False      # pre-pick the preferred card once the first fresh card list arrives
+    mon_sw_active = False     # a card-switch was in progress last frame (show its result once)
     wl_sel = 0               # selected whitelist entry
     wl_scan = False          # scan-&-select sub-mode
     wl_scan_sel = 0
@@ -640,6 +656,7 @@ def main():
         nonlocal msg_screen, msg_buf, msg_scroll, prox_screen, wl_screen, wl_sel, wl_scan
         nonlocal radio_screen, radio_sel
         nonlocal mon_screen, mon_cards, mon_band, mon_dwell, mon_scroll, mon_iw
+        nonlocal mon_sel, mon_confirm, mon_msg, mon_prepick
         nonlocal flash_screen, flash_sel, mc_region_screen, mc_region_sel
         nonlocal comp_screen, comp_sel, comp_scroll, cluster_screen, pair_screen
         nonlocal active_extra, _extras, sel
@@ -726,7 +743,7 @@ def main():
             wl_screen = True; wl_sel = 0; wl_scan = False; return True
         # The radio screens open only over the map: stacked on another screen (fleet,
         # loot, an extra...) that screen would still read B/R/arrows/X beneath them.
-        if cmd in ("_radio_matrix", "_monitor_preview") and (
+        if cmd in ("_radio_matrix", "_multicard_monitor") and (
                 comp_screen or cluster_screen or loot_screen or prox_screen or wl_screen
                 or mesh_screen or mc_region_screen or scan_modal or pair_screen
                 or data_screen or msg_screen or et_screen or flash_screen
@@ -737,10 +754,32 @@ def main():
         # radio matrix (which radio serves which WiFi function)
         if cmd == "_radio_matrix":
             bk.radio_detect_refresh(); radio_screen = True; radio_sel = 0; return True
-        # M1 multi-card monitor PLAN PREVIEW (read-only: inventory + plan, no listening)
-        if cmd == "_monitor_preview":
-            mon_cards = bk.monitor_cards(); mon_iw = bk.monitor_iw_ok()
-            mon_screen = True; mon_scroll = 0; return True
+        # multi-card monitor test screen (inventory + plan + run the test)
+        if cmd == "_multicard_monitor":
+            # the inventory (iw / lsusb / ip) is read in the background; the screen
+            # shows the last snapshot and takes the new one when it arrives
+            if not bk.monitor_active():
+                bk.monitor_refresh()
+            bk.monitor_clear_outcome()           # opening the screen clears the last result
+            mon_screen = True; mon_scroll = 0; mon_sel = 0
+            mon_confirm = None; mon_msg = ""
+            if bk.monitor_active():               # reopened while a test runs: target = the running set
+                _run_phys = set(bk.monitor_status().get("cards", {}))
+                if _run_phys and not mon_pick:    # don't clobber a set the player already edited
+                    for c in mon_cards:
+                        if c["phy"] in _run_phys:
+                            mon_pick.add((c["phy"], c.get("mac", "")))
+                            if not _mon_unique_key(c):
+                                mon_pick_bound.add((c["phy"], c.get("mac", "")))
+            else:                                 # at rest: pre-pick the preferred host card
+                mon_prepick = True                # (again after the first fresh read, below)
+                if not mon_pick:
+                    _pref = bk.monitor_preferred(mon_cards)
+                    _pc = next((c for c in mon_cards if c["phy"] == _pref.get("phy")), None) \
+                        if _pref.get("phy") else None
+                    if _pc is not None and bk.monitor_pick_check(_pc)[0]:
+                        mon_pick.add((_pc["phy"], _pc.get("mac", "")))
+            return True
         # firmware flash board picker
         if cmd == "_flash_esp32":
             flash_screen = True; flash_sel = 0
@@ -1197,6 +1236,42 @@ def main():
     except Exception:
         pass
 
+    def _mon_pin_bands():
+        """The per-card band pins ({phy: "2.4"|"5"}) for the cards in this test, as
+        the backend wants them: it shares a band between cards pinned to it in
+        contiguous channel blocks. Only picked cards count; "auto" cards are absent."""
+        _p = {}
+        for c in mon_cards:
+            if (c["phy"], c.get("mac", "")) not in mon_pick:
+                continue                     # only cards in this test (else: "no such card")
+            _m = mon_pin_mode.get(c["phy"])
+            if _m:
+                _p[c["phy"]] = _m
+        return _p
+
+    def _mon_unique_key(c):
+        """The card's full identity when NO other listed card shares it, else None."""
+        k = bk.monitor_card_key(c)
+        if k is None or sum(1 for x in mon_cards if bk.monitor_card_key(x) == k) != 1:
+            return None
+        return k
+
+    def _mon_frozen():
+        """Everything a start / switch dialog confirms: picks, band pins, plug-bound
+        picks, band and dwell - compared again on [Y]."""
+        return (tuple(sorted(mon_pick)), tuple(sorted(_mon_pin_bands().items())),
+                tuple(sorted(mon_pick_bound)), mon_band, mon_dwell)
+
+    def _mon_target_key():
+        """A hashable snapshot of the picked set + its band pins, to tell when the
+        TARGET differs from the running test (-> offer a card switch)."""
+        return bk.monitor_set_key(sorted(mon_pick), _mon_pin_bands())
+
+    def _mon_pin_nums(c, mode):
+        """Tunable channel numbers of card `c` in band `mode` ("2.4" / "5"); [] otherwise."""
+        key = {"2.4": "band24", "5": "band5"}.get(mode)
+        return [ch["number"] for ch in c.get(key, []) if chplan.tunable(ch)] if key else []
+
     while not window_should_close():
         t = get_time()
         # a hub install/remove that finished after the hub screen closed -> rescan
@@ -1277,7 +1352,8 @@ def main():
         # beneath it (global map keys, loot/cluster nav, opening new screens) may act,
         # so one keypress can't answer a hidden prompt or open a screen under it.
         confirming = bool(confirm_quit or confirm_restore
-                          or confirm_del is not None or dep_prompt is not None)
+                          or confirm_del is not None or dep_prompt is not None
+                          or mon_confirm is not None)
         if (not typing and not menu_open and not wl_screen and not flash_screen
                 and not mc_region_screen and not comp_screen and not scan_modal
                 and not radio_screen and not mon_screen       # modal: their own keys only
@@ -1440,19 +1516,154 @@ def main():
                         or is_key_pressed(KEY_ENTER) or is_key_pressed(KEY_SPACE)):
                     bk.radio_cycle(_rr[radio_sel][0])
             if is_key_pressed(KEY_R): bk.radio_detect_refresh()
-        if mon_screen and not confirm_quit and not _esc_now:        # M1 monitor PLAN PREVIEW keys (read-only)
-            if is_key_pressed(KEY_B):              # cycle band 2.4 -> 5 -> both
-                _mb = (chplan.BAND_24, chplan.BAND_5, chplan.BAND_BOTH)
-                mon_band = _mb[(_mb.index(mon_band) + 1) % len(_mb)]
-            # arrows only: +/- are the global map zoom and would act twice here
-            if is_key_pressed(KEY_RIGHT):
-                mon_dwell = chplan.clamp_dwell(mon_dwell + 50)      # +50 ms dwell
-            if is_key_pressed(KEY_LEFT):
-                mon_dwell = chplan.clamp_dwell(mon_dwell - 50)      # -50 ms dwell
-            if is_key_pressed(KEY_DOWN): mon_scroll = min(max(0, len(mon_cards) - 1), mon_scroll + 1)
-            if is_key_pressed(KEY_UP):   mon_scroll = max(0, mon_scroll - 1)
-            if is_key_pressed(KEY_R):              # re-scan the card inventory
-                mon_cards = bk.monitor_cards(); mon_iw = bk.monitor_iw_ok(); mon_scroll = 0
+        if mon_screen:                         # take a finished background inventory read
+            _inv = bk.monitor_inventory()
+            if _inv[0] != mon_inv_ver:
+                _old_cards = mon_cards
+                mon_inv_ver, mon_cards, mon_iw = _inv[0], _inv[1], _inv[2]
+                mon_sel = max(0, min(mon_sel, len(mon_cards) - 1))
+                if mon_prepick and not _inv[3]:   # the first finished read after opening
+                    mon_prepick = False
+                    if not mon_pick and not bk.monitor_active():
+                        _pref = bk.monitor_preferred(mon_cards)
+                        _pc = next((c for c in mon_cards if c["phy"] == _pref.get("phy")), None) \
+                            if _pref.get("phy") else None
+                        if _pc is not None and bk.monitor_pick_check(_pc)[0]:
+                            mon_pick.add((_pc["phy"], _pc.get("mac", "")))
+                # a card back on another phy (re-plug / a switch) keeps its pick and pin when
+                # exactly one card has its full identity; a pin of an absent card is parked
+                bk.monitor_remap(_old_cards, mon_cards, mon_pick, mon_pin_mode, mon_pin_key, mon_pin_parked,
+                                 mon_pick_bound)
+                _byphy = {c["phy"]: c for c in mon_cards}
+                if not bk.monitor_active():    # keep only picks that are still pickable now
+                    _ok_now = {(c["phy"], c.get("mac", "")) for c in mon_cards
+                               if bk.monitor_pick_check(c)[0]}
+                    mon_pick.intersection_update(_ok_now)
+                for _ph in [p for p in mon_pin_mode if not _mon_pin_nums(_byphy[p], mon_pin_mode[p])]:
+                    mon_pin_mode.pop(_ph, None); mon_pin_key.pop(_ph, None)
+                    mon_msg = "pin on %s cleared - that band has no tunable channel now" % _ph
+                    mon_msg_t = t; mon_msg_col = WARN; mon_msg_dur = 4.0
+            _now_active = bk.monitor_active()  # test just finished -> re-read so LINK/list is current
+            if mon_was_active and not _now_active:
+                bk.monitor_refresh()
+            mon_was_active = _now_active
+            _swst = bk.monitor_switch_status()  # a finished card-switch: show its result once (~6 s)
+            _sw_now = bool(_swst.get("step"))
+            if mon_sw_active and not _sw_now and _swst.get("result"):
+                mon_msg = _swst["result"]; mon_msg_t = t
+                mon_msg_col = SUCCESS if _swst.get("ok") else WARN; mon_msg_dur = 6.0
+            mon_sw_active = _sw_now
+            _drv = bk.monitor_driver_result()  # a NEW driver-load result -> show it longer
+            if _drv[0] != mon_drv_seq:
+                mon_drv_seq = _drv[0]
+                if _drv[2]:
+                    mon_msg = _drv[2]; mon_msg_t = t
+                    mon_msg_col = SUCCESS if _drv[1] else WARN; mon_msg_dur = 8.0
+        if mon_screen and not confirm_quit and mon_confirm is None and not _esc_now:  # monitor TEST keys
+            _mon_run = bk.monitor_active()         # test running/starting/restoring
+            if mon_cards:                          # cursor moves with UP/DOWN (scroll follows in draw)
+                mon_sel = max(0, min(mon_sel, len(mon_cards) - 1))
+                if is_key_pressed(KEY_DOWN): mon_sel = min(len(mon_cards) - 1, mon_sel + 1)
+                if is_key_pressed(KEY_UP):   mon_sel = max(0, mon_sel - 1)
+            _cur = mon_cards[mon_sel] if 0 <= mon_sel < len(mon_cards) else None
+            # the backend is the single rule for whether a card may be picked, and why not
+            _pick_ok, _pick_why = bk.monitor_pick_check(_cur) if _cur is not None else (False, "")
+            # [SPACE] pick and [P] pin edit the TARGET set - allowed even while a test
+            # runs (the radios are untouched until [ENTER] switches to the new set)
+            if is_key_pressed(KEY_SPACE) and _cur is not None:  # toggle the pick on the cursor card
+                _pk = (_cur["phy"], _cur.get("mac", ""))
+                if _pk in mon_pick:            # a picked card is ALWAYS un-pickable
+                    mon_pick.discard(_pk); mon_pick_bound.discard(_pk)
+                elif _pick_ok:
+                    mon_pick.add(_pk)
+                    if not _mon_unique_key(_cur):  # a twin shares its identity: bind to this plug
+                        mon_pick_bound.add(_pk)
+                else:                          # not pickable: show the card's own reason
+                    mon_msg = _pick_why or "this card can't be picked"; mon_msg_t = t
+                    mon_msg_col = WARN; mon_msg_dur = 4.0
+            if is_key_pressed(KEY_P) and _cur is not None:  # pin the cursor card: auto -> 2.4 -> 5 -> auto
+                _cyc = {None: "2.4", "2.4": "5", "5": None}
+                _nm = _cyc.get(mon_pin_mode.get(_cur["phy"]))
+                while _nm is not None and not _mon_pin_nums(_cur, _nm):
+                    _nm = _cyc.get(_nm)        # a band this card cannot tune is never offered
+                _grp = sum(1 for c in mon_cards if c["phy"] != _cur["phy"]
+                           and (c["phy"], c.get("mac", "")) in mon_pick
+                           and mon_pin_mode.get(c["phy"]) == _nm)
+                if _nm is None and not (_mon_pin_nums(_cur, "2.4") or _mon_pin_nums(_cur, "5")):
+                    mon_msg = "this card has no tunable channel to pin"; mon_msg_t = t
+                    mon_msg_col = WARN; mon_msg_dur = 4.0
+                elif _nm is not None and _grp >= chplan.MAX_PIN_GROUP:
+                    mon_msg = "at most %d cards can share %s GHz" % (chplan.MAX_PIN_GROUP, _nm)
+                    mon_msg_t = t; mon_msg_col = WARN; mon_msg_dur = 4.0
+                elif _nm is None:
+                    mon_pin_mode.pop(_cur["phy"], None)
+                else:
+                    mon_pin_mode[_cur["phy"]] = _nm
+                    mon_pin_key[_cur["phy"]] = _mon_unique_key(_cur)   # None = bound to this plug
+            if _mon_run:
+                # while the test runs the radios are busy: band/dwell/[D]/[R]/[W] are locked
+                # (the TARGET picks/pins can still be edited, then [ENTER] switches)
+                if (is_key_pressed(KEY_B) or is_key_pressed(KEY_LEFT) or is_key_pressed(KEY_RIGHT)
+                        or is_key_pressed(KEY_D) or is_key_pressed(KEY_W)):
+                    mon_msg = "test running - edit the picked set, then [ENTER] to switch"; mon_msg_t = t
+                    mon_msg_col = WARN; mon_msg_dur = 4.0
+                if is_key_pressed(KEY_R):      # re-read the cards (read-only): a newly plugged
+                    bk.monitor_refresh()       # card becomes pickable for a switch
+            else:
+                if is_key_pressed(KEY_B):          # cycle band 2.4 -> 5 -> both
+                    _mb = (chplan.BAND_24, chplan.BAND_5, chplan.BAND_BOTH)
+                    mon_band = _mb[(_mb.index(mon_band) + 1) % len(_mb)]
+                # arrows only: +/- are the global map zoom and would act twice here
+                if is_key_pressed(KEY_RIGHT): mon_dwell = chplan.clamp_dwell(mon_dwell + 50)
+                if is_key_pressed(KEY_LEFT):  mon_dwell = chplan.clamp_dwell(mon_dwell - 50)
+                if is_key_pressed(KEY_D):      # load a driver for a NO DRIVER card
+                    _offer = bk.monitor_driver_offer(_cur) if _cur is not None else None
+                    if _offer is not None:     # (model, module) -> shown in the confirm modal
+                        mon_confirm = ("driver", (_cur.get("usb_port", ""), _cur.get("usb_id", "")), _offer)
+                    else:
+                        mon_msg = "[D] only loads a driver for a NO DRIVER card"; mon_msg_t = t
+                        mon_msg_col = WARN; mon_msg_dur = 4.0
+                if is_key_pressed(KEY_R):      # drop the last result + re-scan (background)
+                    bk.monitor_clear_outcome(); bk.monitor_refresh()
+                if is_key_pressed(KEY_W):      # choose whether the NEXT test writes APs to wardrive
+                    _why = bk.monitor_set_rx(not bk.monitor_rx_wanted())
+                    if _why:                   # refused (only while a test runs -> frozen)
+                        mon_msg = _why; mon_msg_t = t
+                        mon_msg_col = WARN; mon_msg_dur = 4.0
+            if is_key_pressed(KEY_X):          # forget the preferred host card (asks first)
+                if bk.monitor_preferred(mon_cards).get("set"):
+                    mon_confirm = ("clearpref", None)
+                else:
+                    mon_msg = "no preferred card set"; mon_msg_t = t
+                    mon_msg_col = WARN; mon_msg_dur = 4.0
+            # cards/pins pickable now -> how many would really start, and does the TARGET
+            # differ from the running set (-> a switch rather than a fresh start)
+            _npick = sum(1 for c in mon_cards
+                         if (c["phy"], c.get("mac", "")) in mon_pick and bk.monitor_pick_check(c)[0])
+            _rk = bk.monitor_running_key()     # the set the RUNNING test really uses (backend)
+            _differs = (_rk is not None and (_mon_target_key() != _rk or bk.monitor_running_degraded()))
+            if is_key_pressed(KEY_S):          # start / stop the monitor test
+                if _mon_run:
+                    bk.monitor_stop()          # stop at once, no confirm
+                elif mon_pick:                 # ask before touching radios; the dialog FREEZES the set
+                    mon_confirm = ("start", bk.monitor_power_note(_npick), _mon_frozen())
+                else:
+                    mon_msg = "pick a card with [SPACE] first"; mon_msg_t = t
+                    mon_msg_col = WARN; mon_msg_dur = 4.0
+            elif is_key_pressed(KEY_ENTER):    # at rest = [S] start; while running = switch cards
+                if _mon_run:
+                    if _differs and mon_pick:
+                        mon_confirm = ("switch", bk.monitor_power_note(_npick),
+                                       sorted(bk.monitor_status().get("cards", {})),
+                                       sorted(p for p, _m in mon_pick), _mon_frozen())
+                    elif _differs:             # the target is empty
+                        mon_msg = "pick a card with [SPACE] first"; mon_msg_t = t
+                        mon_msg_col = WARN; mon_msg_dur = 4.0
+                elif mon_pick:
+                    mon_confirm = ("start", bk.monitor_power_note(_npick), _mon_frozen())
+                else:
+                    mon_msg = "pick a card with [SPACE] first"; mon_msg_t = t
+                    mon_msg_col = WARN; mon_msg_dur = 4.0
         if wl_screen and not confirm_quit:         # whitelist editor keys
             wl_e = bk.wl_entries()
             if wl_scan:
@@ -1574,6 +1785,8 @@ def main():
                         bk.watch_connect(addr)
             elif comp_screen == "gameupd":
                 gl = bk.game_update_info()
+                if is_key_pressed(KEY_DOWN): comp_scroll += 1      # scroll changelog
+                if is_key_pressed(KEY_UP):   comp_scroll = max(0, comp_scroll - 1)
                 if is_key_pressed(KEY_ENTER) and not gl[1]:
                     if bk.game_update_available(): bk.game_update_run()
                     else: bk.check_game_update()
@@ -1607,6 +1820,8 @@ def main():
                 dep_prompt = None
             elif cluster_overlay is not None:   # a fleet-screen modal (release/export) eats ESC first
                 cluster_overlay = None
+            elif mon_confirm is not None:     # cancel a monitor Y/N prompt before closing its screen
+                mon_confirm = None
             elif confirm_del is not None:     # cancel a pending session delete first
                 confirm_del = None
             elif scan_modal:
@@ -1708,6 +1923,31 @@ def main():
                 _ss = bk.sessions() or []
                 loot_log_sel = max(0, min(loot_log_sel, len(_ss) - 1))
             if is_key_pressed(KEY_N): confirm_del = None
+        if mon_confirm is not None:           # multi-card monitor start / switch / driver / pref (Y/N)
+            if is_key_pressed(KEY_Y):
+                if mon_confirm[0] in ("start", "switch"):
+                    # exactly the set the dialog showed (frozen when it opened); the
+                    # power gate is decided by the backend NOW, not by the old reading
+                    _fz = mon_confirm[-1]
+                    if _fz != _mon_frozen():
+                        mon_msg = "the card list changed meanwhile - check it and confirm again"
+                        mon_msg_t = t; mon_msg_col = WARN; mon_msg_dur = 5.0
+                    else:
+                        _fp, _fpins, _fb, _fband, _fdw = _fz
+                        if mon_confirm[0] == "start":
+                            _why = bk.monitor_start(list(_fp), _fband, _fdw, pins=dict(_fpins), bound=set(_fb))
+                        else:
+                            _why = bk.monitor_switch(list(_fp), _fband, _fdw, pins=dict(_fpins), bound=set(_fb))
+                        if _why:                   # non-empty = the reason (power, a card ...)
+                            mon_msg = _why; mon_msg_t = t; mon_msg_col = WARN; mon_msg_dur = 5.0
+                elif mon_confirm[0] == "clearpref":
+                    bk.monitor_clear_pref()
+                    mon_msg = "preferred host card forgotten"; mon_msg_t = t
+                    mon_msg_col = SUCCESS; mon_msg_dur = 4.0
+                elif mon_confirm[0] == "driver":
+                    bk.monitor_load_driver(*mon_confirm[1])
+                mon_confirm = None
+            if is_key_pressed(KEY_N): mon_confirm = None
         if dep_prompt:
             if is_key_pressed(KEY_Y):
                 _dp_item, _dp_kind = dep_prompt[0], dep_prompt[1]
@@ -2203,14 +2443,19 @@ def main():
             if _adsb_live or zoom >= 1.4:
                 text(mono, "FL%03d %dkt" % (max(0, alt) // 100, ac.get("spd", 0)),
                      x + 10, y - 1, 11, C(ac_c.r, ac_c.g, ac_c.b, 210))
-        # radar header readout (top-left of the map pane)
+        # radar header readout (top-left of the map pane). Sits BELOW the [TAB]/status
+        # overlay rows and carries its own dark backing panel so the dark-on-map text
+        # stays readable and never overlaps the header hint row.
         if _adsb_live and not field and mapx0 < W:
-            _hx = mapx0 + 14
-            draw_circle(_hx + 4, by0 + 16, 4, C(TEAL.r, TEAL.g, TEAL.b, 150 + int(90 * math.sin(t * 3))))
-            text(mono, "ADS-B RADAR", _hx + 16, by0 + 9, 16, TEAL)
-            text(mono, "%d on scope / %d tracked   BRG %03d"
-                 % (len(_acs), bk.aircraft_total(), int((t * 55) % 360)),
-                 _hx + 16, by0 + 28, 13, C(TEAL.r, TEAL.g, TEAL.b, 180))
+            _hx = mapx0 + 14; _ay = by0 + 60
+            _astat = "%d on scope / %d tracked   BRG %03d" % (len(_acs), bk.aircraft_total(), int((t * 55) % 360))
+            _aw = int(max(tw(mono, "ADS-B RADAR", 16),
+                          tw(mono, "%d on scope / %d tracked   BRG 000" % (len(_acs), bk.aircraft_total()), 13))) + 42
+            draw_rectangle(_hx - 6, _ay - 5, _aw, 46, C(5, 8, 13, 210))
+            draw_rectangle(_hx - 6, _ay - 5, 3, 46, TEAL)
+            draw_circle(_hx + 4, _ay + 8, 4, C(TEAL.r, TEAL.g, TEAL.b, 150 + int(90 * math.sin(t * 3))))
+            text(mono, "ADS-B RADAR", _hx + 16, _ay, 16, TEAL)
+            text(mono, _astat, _hx + 16, _ay + 20, 13, C(TEAL.r, TEAL.g, TEAL.b, 200))
         # MeshCore nodes that advertised a position: node glyph + name
         for nd in bk.mc_nodes():
             sx, sy = geo2scr(nd["lat"], nd["lon"])
@@ -2648,25 +2893,36 @@ def main():
 
         zlab = min(ZOOM_LABELS, key=lambda zl: abs(zl[0] - zoom))[1]
         text(mono, "Z:" + zlab, W - 100, by0 + 12, 16, TEAL)
-        text(mono, "[+/-] zoom", W - 100, by1 - 44, 13, DIM)
+        # bottom-right map hints get a dark backing + brighter colour so they are not
+        # dark-on-dark over the map / a big map label.
+        _zh = "[+/-] zoom"; _zw = tw(mono, _zh, 14); _zx = W - 18 - _zw
+        draw_rectangle(int(_zx) - 6, by1 - 46, int(_zw) + 12, 22, C(5, 8, 13, 205))
+        text(mono, _zh, _zx, by1 - 44, 14, ICE)
         text(mono, "NODES:%d" % len(valid), W - 118, by0 + 32, 16, DIM)
         text(mono, "CL:%d" % len(clusters), W - 118, by0 + 52, 16, DIM)
-        # cluster-nav state hint
+        # cluster-nav state hint (also backed so it stays readable over the map)
         if cluster_sel >= 0 and cluster_sel < len(clusters):
             _hc = clusters[cluster_sel]
             chint = "CLUSTER %d/%d  %d nodes  [ENTER] open  [<>^v] move  [C] off" % (
                 cluster_sel + 1, len(clusters), _hc["count"])
-            text(mono, chint, W - 18 - tw(mono, chint, 15), by1 - 26, 15, ICE)
+            _chw = tw(mono, chint, 15); _chx = W - 18 - _chw
+            draw_rectangle(int(_chx) - 6, by1 - 30, int(_chw) + 12, 24, C(5, 8, 13, 205))
+            text(mono, chint, _chx, by1 - 26, 15, ICE)
         else:
             chint = "[C] Cluster Select  (%d)" % len(clusters)
-            text(mono, chint, W - 18 - tw(mono, chint, 16), by1 - 26, 16, TEAL)
-        if not menu_open:
-            text(mono, "[TAB] MENU", 20, by0 + 12, 17, DIM)
-        # last-action readout (top-left of map, so the bottom is free for badges)
+            _chw = tw(mono, chint, 16); _chx = W - 18 - _chw
+            draw_rectangle(int(_chx) - 6, by1 - 30, int(_chw) + 12, 24, C(5, 8, 13, 205))
+            text(mono, chint, _chx, by1 - 26, 16, TEAL)
+        # (the "[TAB] MENU" overlay was removed here: it duplicated the "TAB=menu"
+        # hint in the header hint row below and was drawn dark-on-dark over the map.)
+        # last-action readout (top-left of map, so the bottom is free for badges) —
+        # on its own dark backing so a bright map label can't swallow it.
         stx = bk.status()
         if stx:
             scol = SUCCESS if any(k in stx.lower() for k in ("found", "ready", "started", "live", "done")) else ICE
-            text(monoB, "> " + stx[:56], mapx0 + 20, by0 + 34, 16, scol)
+            _stx = "> " + stx[:56]
+            draw_rectangle(mapx0 + 16, by0 + 30, int(tw(monoB, _stx, 16)) + 12, 26, C(5, 8, 13, 200))
+            text(monoB, _stx, mapx0 + 20, by0 + 34, 16, scol)
         if not field and bk.scan_count() > 0:
             nc = "NETS: %d" % bk.scan_count()
             text(monoB, nc, mapx0 + (W - mapx0) // 2 - tw(monoB, nc, 17) / 2, by0 + 12, 17, TEAL)
@@ -2682,11 +2938,16 @@ def main():
                     "evil_twin": DANGER, "wpasec_uploader": SUCCESS, "flipper": WARN,
                     "skywatch": ICE, "iot_hunter": C(120, 220, 120), "emergency": C(255, 80, 80)}
             bch = 26
+            _bsorted = sorted(_badges)
             bx = mapx0 + 16; byb = by1 - bch - 4
-            for bid in sorted(_badges):
+            # one opaque dark strip behind the whole tag row so the tags stay
+            # readable even over a big map region label (e.g. "NETHERLANDS")
+            _btot = sum(int(tw(monoB, BLAB.get(b, b[:3].upper()), 18)) + 18 + 8 for b in _bsorted) - 8
+            draw_rectangle(bx - 6, byb - 4, int(_btot) + 12, bch + 8, C(5, 8, 13, 218))
+            for bid in _bsorted:
                 lab = BLAB.get(bid, bid[:3].upper()); col = BCOL.get(bid, WARN)
                 bwc = int(tw(monoB, lab, 18)) + 18
-                draw_rectangle(bx, byb, bwc, bch, C(col.r, col.g, col.b, 34))
+                draw_rectangle(bx, byb, bwc, bch, C(col.r, col.g, col.b, 70))
                 draw_rectangle(bx, byb, 3, bch, col)
                 draw_rectangle_lines_ex(Rectangle(bx, byb, bwc, bch), 1, col)
                 text(monoB, lab, bx + 9, byb + 5, 18, col)
@@ -2785,7 +3046,7 @@ def main():
                 draw_triangle(Vector2(float(_rw - _cham), float(ty)),      # chamfer the top-right corner
                               Vector2(float(_rw), float(ty + _cham)), Vector2(float(_rw), float(ty)), _bgcut)
                 draw_rectangle(0, ty, 3, _rh, cc if on else C(cc.r, cc.g, cc.b, 170))   # left spine
-                text(dispB, nm, 14, ty + (_rh - 20) / 2, 17, HI if on else C(190, 205, 220, 255), 1)
+                text(dispB, nm, 14, ty + (_rh - 24) / 2, 20, HI if on else C(190, 205, 220, 255), 1)
                 text(mono, "%03d" % ((i + 1) * 2), _rw - 34, ty + 3, 11, C(cc.r, cc.g, cc.b, 150), 1)
                 _ax, _ay = float(_rw - 17), ty + _rh / 2 + 1    # right-pointing arrow
                 draw_triangle(Vector2(_ax, _ay - 5), Vector2(_ax, _ay + 5), Vector2(_ax + 7, _ay), _acc)
@@ -2804,10 +3065,13 @@ def main():
                 tgt = "%d networks - [C] select target" % len(_nets)
             else:
                 tgt = "no target - run a scan first"
-            text(mono, tgt, ix + 10, by0 + 60, 16, DIM)
+            text(mono, tgt, ix + 10, by0 + 60, 18, DIM)
             iy = by0 + 96
-            rowh = max(22, min(30, (by1 - iy - 10) // max(1, len(items))))
-            fsz = 19 if rowh >= 28 else (17 if rowh >= 25 else 15)
+            # row height + item font grow together; everything below (visible-row
+            # count, scrollbar, tooltip anchor) is derived from rowh, so enlarging
+            # here keeps the scroll math correct with no hard-coded old height.
+            rowh = max(26, min(34, (by1 - iy - 10) // max(1, len(items))))
+            fsz = 21 if rowh >= 32 else (19 if rowh >= 28 else 17)
             # Scroll window: when the list is taller than the panel even at the
             # minimum row height (e.g. ADDONS), show only a window of rows that
             # follows the cursor, so the selected item is never off-screen.
@@ -2825,9 +3089,9 @@ def main():
                     draw_rectangle(ix, rowy - 3, mw - ix - 300, rowh - 2, C(tcol.r, tcol.g, tcol.b, 36))
                     draw_rectangle(ix, rowy - 3, 3, rowh - 2, tcol)
                 kc = tcol if on else C(54, 80, 106)
-                kbh = min(20, rowh - 4)
+                kbh = min(22, rowh - 4)
                 draw_rectangle(ix + 8, rowy, 30, kbh, kc)
-                text(monoB, k, ix + 8 + (30 - tw(monoB, k, 16)) / 2, rowy + 1, 16, VOID if on else HI)
+                text(monoB, k, ix + 8 + (30 - tw(monoB, k, 18)) / 2, rowy + 1, 18, VOID if on else HI)
                 lcol = (DANGER if tname == "ATTACK" else SUCCESS) if run else (HI if on else TXT)
                 text(mono, label, ix + 50, rowy, fsz, lcol)
                 if run:
@@ -2843,7 +3107,7 @@ def main():
             if show_tip and 0 <= sel < len(items):
                 desc = MENU_DESC.get(items[sel][1], "")
                 if desc:
-                    tfs = 16; maxw = 360; pad = 12
+                    tfs = 19; maxw = 360; pad = 12
                     lines = []; cur = ""
                     for wrd in desc.split(" "):
                         test = (cur + " " + wrd).strip()
@@ -2892,26 +3156,42 @@ def main():
             (gtext if not field else text)(dispB, part, lx, 15, 26, pc, 1)
             lx += tw(dispB, part, 26, 1)
         cx0 = int(lx) + 28
-        def chip(x, label, on, warn=False):
-            col = SUCCESS if on else (WARN if warn else DIM)
-            draw_circle(x, 28, 5, col); text(mono, label, x + 12, 20, 16, TXT)
-            return x + 26 + tw(mono, label, 16)
+        # Right limit for the status chips: the left edge of the @name badge (or of
+        # the IDLE/SCANNING pill when there is no name). On a narrow window this can
+        # move left, so chips that would run under the badge drop their status suffix
+        # instead of being overdrawn/cut (fixes "RADIO" clipped by @name).
+        _sptxt_h = "SCANNING" if scanning else "IDLE"
+        _spx_h = W - 360 - (tw(dispB, _sptxt_h, 22, 1) + 54)
+        _chips_lim = (_spx_h - 168 if bk.wdg_username() else _spx_h) - 12
         esp_lbl = "ESP32" if bk.connected else ("ESP32 off" if bk.ok else "DEMO")
         gps_lbl = ("GPS %dsat" % bk.gps_sats()) if (bk.state and bk.state.gps_fix_valid) else ("GPS ..." if bk.gps_on else "GPS off")
         lora_run = bk.lora_on(); sdr_run = bk.sdr_on(); sdr_rail = bk.sdr_enabled()
-        hx = chip(cx0, esp_lbl, bk.connected)
-        hx = chip(int(hx) + 16, gps_lbl, bool(bk.state and bk.state.gps_fix_valid), warn=bk.gps_on)
         # LoRa: green when a mesh stack runs, amber when only the rail is powered
-        # (SYSTEM > LoRa on, no stack picked yet), grey when off - like RADIO below
+        # (SYSTEM > LoRa on, no stack picked yet), grey when off - like RADIO below.
         lora_run = bk.mesh_running()            # MeshCore or Meshtastic
         _lora_pwr = lora_run or bk.lora_rail()
-        hx = chip(int(hx) + 16, "LoRa" + (" ON" if lora_run else (" idle" if _lora_pwr else " off")),
-                  lora_run, warn=_lora_pwr)
         # RADIO: green when a mode is live (ADSB/433/SVC), amber when the rail is
-        # powered but idle, grey when off — mirrors the OG ('SDR', _sdr_enabled) light
+        # powered but idle, grey when off — mirrors the OG ('SDR', _sdr_enabled) light.
         radio_lbl = ("RADIO " + (bk.sdr_mode().upper().replace("EMERGENCY", "SVC").replace("KEYHUNT", "433").replace("GRAB433", "CAP"))) if sdr_run \
             else ("RADIO rdy" if sdr_rail else "RADIO off")
-        chip(int(hx) + 16, radio_lbl, sdr_run, warn=sdr_rail)
+        # Each chip: (full label, short label, on, warn). The coloured dot already
+        # shows on/off/warn state, so when the full row would reach under the @name
+        # badge / IDLE pill we fall back to short labels for ALL chips at once (a
+        # per-chip fallback would let early chips hog the space and still clip RADIO).
+        _chips = [
+            (esp_lbl, esp_lbl.split(" ")[0], bk.connected, False),
+            (gps_lbl, "GPS", bool(bk.state and bk.state.gps_fix_valid), bk.gps_on),
+            ("LoRa" + (" ON" if lora_run else (" idle" if _lora_pwr else " off")), "LoRa", lora_run, _lora_pwr),
+            (radio_lbl, "RADIO", sdr_run, sdr_rail),
+        ]
+        _full_end = cx0 + sum(26 + tw(mono, _f, 16) for _f, _, _, _ in _chips) + 16 * (len(_chips) - 1)
+        _chips_short = _full_end > _chips_lim
+        _hxx = cx0
+        for _full, _sh, _on, _warn in _chips:
+            _lb = _sh if _chips_short else _full
+            _ccol = SUCCESS if _on else (WARN if _warn else DIM)
+            draw_circle(int(_hxx), 28, 5, _ccol); text(mono, _lb, _hxx + 12, 20, 16, TXT)
+            _hxx += 26 + tw(mono, _lb, 16) + 16
         # Update banners — centered just BELOW the top bar so they never overlap the
         # HUD widgets (LV/XP/scan all live inside the bar). If both are present they
         # stack one under the other instead of colliding.
@@ -3007,9 +3287,14 @@ def main():
         draw_rectangle(0, sy, W, STA, VOID); draw_line(0, sy, W, sy, C(14, 20, 32, 255))
         text(mono, "Fi:", 20, sy + 10, 18, DIM); text(monoB, str(fi), 50, sy + 10, 18, TEAL)
         fx = 50 + tw(monoB, str(fi), 18) + 18
-        pre = "HS:%d PWD:%d PWN:%d  ADS-B:%d/0  LoRa:" % (hs, pwd, pwn, adsb)
+        # ("LoRa:IDLE" removed: it was a static label (always "IDLE") duplicating the
+        # live LoRa state already shown by the header chip.)
+        pre = "HS:%d PWD:%d PWN:%d  ADS-B:%d/0" % (hs, pwd, pwn, adsb)
         text(mono, pre, fx, sy + 10, 18, DIM)
-        text(monoB, "IDLE", fx + tw(mono, pre, 18), sy + 10, 18, TEAL)
+        if bk.monitor_active():   # multi-card monitor test is live (SYSTEM > Multi-Card Monitor)
+            _mx = fx + tw(mono, pre, 18) + 24
+            text(mono, "MON:", _mx, sy + 10, 18, DIM)
+            text(monoB, "TEST", _mx + tw(mono, "MON:", 18), sy + 10, 18, SUCCESS)
         gps = bk.gps_text()
         gpsx = W - 20 - tw(monoB, gps, 18)
         text(monoB, gps, gpsx, sy + 10, 18, SUCCESS if (bk.state and bk.state.gps_fix_valid) else DIM)
@@ -3674,7 +3959,7 @@ def main():
             draw_rectangle(0, 0, W, H, C(4, 7, 12, 255))
             for gx in range(0, W, 64): draw_line(gx, 46, gx, H, C(53, 230, 255, 7))
             draw_rectangle(0, 0, W, 46, C(9, 13, 20, 255)); draw_line(0, 46, W, 46, tcol)
-            gtext(dispB, ttl, 24, 10, 24, HI, 1)
+            gtext(dispB, ttl, 24, 8, 26, HI, 1)
             log = []
             mrows = []        # (label,) selectable menu rows
             selmax = 0
@@ -3730,28 +4015,47 @@ def main():
             elif comp_screen == "gameupd":
                 remote, busy, glog = bk.game_update_info()
                 avail = bk.game_update_available()
-                text(mono, "installed: v%s" % bk.game_version(), 24, 64, 16, TEAL)
-                text(mono, "remote:  %s" % (remote or "checking..."), 24, 90, 16,
+                text(mono, "installed: v%s" % bk.game_version(), 24, 66, 18, TEAL)
+                text(mono, "remote:  %s" % (remote or "checking..."), 24, 94, 18,
                      MAGENTA if avail else (SUCCESS if "up to date" in remote else DIM))
                 lat = bk.game_update_latest()
                 if avail and lat:
-                    text(mono, "new:  %s" % lat, 24, 114, 15, ICE)
+                    text(mono, "new:  %s" % lat, 24, 122, 17, ICE)
                 if busy:
-                    text(monoB, "installing... do not power off", 24, 140, 16, ICE)
+                    text(monoB, "installing... do not power off", 24, 150, 18, ICE)
                 elif avail:
-                    text(monoB, "[ENTER] download + install + restart", 24, 140, 16, SUCCESS)
+                    text(monoB, "[ENTER] download + install + restart", 24, 150, 18, SUCCESS)
                 else:
-                    text(mono, "[ENTER] re-check for updates", 24, 140, 16, DIM)
-                # changelog: every new remote commit, newest first (fits above the log panel)
+                    text(mono, "[ENTER] re-check for updates", 24, 150, 18, DIM)
+                # changelog: each new remote commit, wrapped to the panel width by
+                # measured text width (not char count) and scrolled with UP/DOWN so
+                # long notes always stay inside the panel, above the OUTPUT log.
                 _clog = bk.game_changelog()
                 if avail and _clog:
-                    text(monoB, "CHANGELOG  (%d new)" % len(_clog), 24, 172, 14, MAGENTA)
-                    _cy = 194
+                    _cfs = 17; _cx = 32; _cmaxw = W - _cx - 24
+                    _clines = []                       # flattened, wrapped display lines
                     for _cl in _clog:
-                        if _cy > H - 252:
-                            text(mono, "...", 32, _cy, 15, DIM); break
-                        text(mono, "- " + _cl[:112], 32, _cy, 15, TXT)
-                        _cy += 20
+                        _cur = ""
+                        for _w in ("- " + _cl).split(" "):
+                            _tst = (_cur + " " + _w).strip()
+                            if _cur and tw(mono, _tst, _cfs) > _cmaxw:
+                                _clines.append(_cur); _cur = _w
+                            else:
+                                _cur = _tst
+                        if _cur:
+                            _clines.append(_cur)
+                    _cy0 = 212; _clh = int(_cfs * UISCALE) + 7
+                    _cbot = H - 262                    # keep clear of the OUTPUT label
+                    _cvis = max(1, (_cbot - _cy0) // _clh)
+                    comp_scroll = max(0, min(comp_scroll, max(0, len(_clines) - _cvis)))
+                    _hdr = "CHANGELOG  (%d new)" % len(_clog)
+                    text(monoB, _hdr, 24, 184, 17, MAGENTA)
+                    if len(_clines) > _cvis:
+                        _si = "%d-%d / %d  [UP/DOWN]" % (comp_scroll + 1,
+                              min(len(_clines), comp_scroll + _cvis), len(_clines))
+                        text(mono, _si, 24 + tw(monoB, _hdr, 17) + 20, 186, 14, DIM)
+                    for _i, _ln in enumerate(_clines[comp_scroll:comp_scroll + _cvis]):
+                        text(mono, _ln, _cx, _cy0 + _i * _clh, _cfs, TXT)
                 log = glog
             # menu rows (flipper/subghz/watch-connected)
             if mrows:
@@ -3864,24 +4168,80 @@ def main():
                  40, H - 34, 16, TEAL)
 
         if mon_screen:
-            # M1 MULTI-CARD MONITOR PLAN PREVIEW - READ-ONLY. This screen never
-            # touches a radio, never starts a capture: it only shows the detected
-            # monitor-capable cards and the passive channel plan that WOULD be used.
+            # MULTI-CARD MONITOR TEST MODE. Picked cards are put into monitor mode
+            # and hop channels on a passive plan - nothing is captured or transmitted.
+            # The internet-carrying card is excluded and never touched.
             draw_rectangle(0, 0, W, H, C(4, 7, 12, 255))
             for gx in range(0, W, 64): draw_line(gx, 46, gx, H, C(53, 230, 255, 7))
             draw_rectangle(0, 0, W, 46, C(9, 13, 20, 255)); draw_line(0, 46, W, 46, MAGENTA)
             gtext(dispB, "MULTI-CARD MONITOR", 24, 10, 24, HI, 1)
-            text(mono, "// passive multi-card Wi-Fi scan plan",
+            text(mono, ("// multi-card Wi-Fi monitor + channel hop + AP observations to wardrive"
+                        if bk.monitor_rx_wanted() else
+                        "// multi-card Wi-Fi monitor + channel hop (no capture)"),
                  24 + tw(dispB, "MULTI-CARD MONITOR", 24, 1) + 16, 18, 16, DIM)
-            # experimental PREVIEW banner (unmissable: this starts nothing)
-            draw_rectangle(24, 56, W - 48, 30, C(255, 46, 136, 28))
-            draw_rectangle_lines_ex(Rectangle(24, 56, W - 48, 30), 1, MAGENTA)
-            draw_rectangle(24, 56, 4, 30, MAGENTA)
-            text(monoB, "PREVIEW - passive plan only, no listening yet (experimental)",
-                 40, 61, 18, MAGENTA)
+            # state-dependent banner: live phases first, then the last result, else test-mode
+            _mon_st = bk.monitor_status()
+            _mstate = _mon_st.get("state", "idle")
+            _mon_run = bk.monitor_active()
+            _outcome = _mon_st.get("outcome")
+            _sw_ui = bk.monitor_switch_status()
+            if _sw_ui.get("step"):             # a card switch is in flight - its own banner
+                _swstep = {"stopping": "stopping the old set", "restoring": "restoring the old cards",
+                           "checking": "checking the new set", "starting": "starting the new set"
+                           }.get(_sw_ui["step"], _sw_ui["step"])
+                _btxt = "SWITCHING %s -> %s: %s" % (", ".join(_sw_ui.get("from") or []) or "?",
+                                                    ", ".join(_sw_ui.get("to") or []) or "?", _swstep)
+                _bcol = ICE; _bfill = C(53, 230, 255, 30)
+            elif _mstate == "recovering":
+                _btxt = "restoring cards from an unclean exit..."
+                _bcol = WARN; _bfill = C(255, 176, 32, 30)
+            elif _mstate in ("starting", "preparing"):
+                _btxt = "STARTING - checking and preparing the cards..."
+                _bcol = ICE; _bfill = C(53, 230, 255, 30)
+            elif _mstate == "running":
+                _btxt = "MONITOR TEST RUNNING - [S] stop and restore the cards"
+                _bcol = SUCCESS; _bfill = C(46, 230, 120, 34)
+            elif _mstate == "stopping":
+                _btxt = "restoring the cards..."; _bcol = WARN; _bfill = C(255, 176, 32, 30)
+            elif _outcome:                 # the result of the last finished test (kept until [R])
+                _okind = _outcome.get("kind", "")
+                _btxt = (_outcome.get("text") or "test finished").strip()
+                _bcol, _bfill = {
+                    "ok":            (SUCCESS, C(46, 230, 120, 34)),
+                    "cancelled":     (TEAL,    C(34, 211, 219, 34)),
+                    "stopped_early": (WARN,    C(255, 176, 32, 30)),
+                    "start_failed":  (DANGER,  C(255, 64, 64, 34)),
+                    "crashed":       (DANGER,  C(255, 64, 64, 34)),
+                    "needs_restore": (DANGER,  C(255, 64, 64, 34)),
+                }.get(_okind, (WARN, C(255, 176, 32, 30)))
+            elif _mstate in ("failed", "needs_restore"):   # result missing but state says error
+                _btxt = (_mon_st.get("error") or "monitor failed - cards may need a restore").strip()
+                _bcol = DANGER; _bfill = C(255, 64, 64, 34)
+            else:
+                _btxt = ("TEST MODE - picked cards go to monitor mode and hop channels; "
+                         + ("AP observations to wardrive only (experimental)"
+                            if bk.monitor_rx_wanted() else "nothing is captured (experimental)"))
+                _bcol = MAGENTA; _bfill = C(255, 46, 136, 28)
+            draw_rectangle(24, 56, W - 48, 30, _bfill)
+            draw_rectangle_lines_ex(Rectangle(24, 56, W - 48, 30), 1, _bcol)
+            draw_rectangle(24, 56, 4, 30, _bcol)
+            _bfs = 18
+            while _bfs > 12 and tw(monoB, _btxt, _bfs) > W - 72: _bfs -= 1
+            while len(_btxt) > 12 and tw(monoB, _btxt, _bfs) > W - 72:   # still too long: cut
+                _btxt = _btxt[:-4] + "..."
+            text(monoB, _btxt, 40, 61, _bfs, _bcol)
 
             _band_lbl = {chplan.BAND_24: "2.4 GHz", chplan.BAND_5: "5 GHz", chplan.BAND_BOTH: "2.4 + 5 GHz"}
-            plan = bk.monitor_plan(mon_cards, mon_band, mon_dwell)
+            # plan of the PICKED cards when any are picked, else of all cards
+            _plan_cards = ([c for c in mon_cards if (c["phy"], c.get("mac", "")) in mon_pick]
+                           if mon_pick else mon_cards)
+            plan = bk.monitor_plan(_plan_cards, mon_band, mon_dwell, pins=_mon_pin_bands())
+            _mon_cstat = _mon_st.get("cards", {})
+            _pref = bk.monitor_preferred(mon_cards)     # the remembered preferred host card
+            _pref_phy = _pref.get("phy") or ""
+            _run_phys = set(_mon_cstat) if _mon_run else set()   # the cards really in the test now
+            _rk = bk.monitor_running_key()     # the set the RUNNING test really uses (backend)
+            _differs = (_rk is not None and (_mon_target_key() != _rk or bk.monitor_running_degraded()))
             # band + dwell controls row
             text(mono, "BAND", 40, 104, 16, DIM)
             _bx = 110
@@ -3896,11 +4256,28 @@ def main():
                 _bx += _w + 8
             text(mono, "DWELL", _bx + 20, 104, 16, DIM)
             text(monoB, "%d ms/ch" % plan["dwell_ms"], _bx + 90, 103, 18, ICE)
+            # whether the NEXT test also saves heard APs to the wardrive (frozen while running)
+            _rxw = bk.monitor_rx_wanted()
+            _wd_lbl = ("WARDRIVE: ON - AP observations saved as wardrive rows" if _rxw
+                       else "WARDRIVE: OFF  [W]")
+            _wdx = _bx + 90 + int(tw(monoB, "%d ms/ch" % plan["dwell_ms"], 18)) + 40
+            _wdfs = 16
+            while _wdfs > 11 and _wdx + tw(monoB, _wd_lbl, _wdfs) > W - 40: _wdfs -= 1
+            text(monoB, _wd_lbl, _wdx, 104, _wdfs, SUCCESS if _rxw else DIM)
 
             if not mon_iw:      # say so, but still list what was found (e.g. NO DRIVER cards)
                 text(monoB, "'iw' missing: card channels cannot be read - sudo apt install iw, then [R]",
                      330, 133, 15, WARN)
-            if not mon_cards:
+            # left hint slot (one at a time, by urgency)
+            if bk.monitor_driver_loading():     # [D] load in progress -> re-detect when it finishes
+                text(monoB, "loading driver... then press [R]", 40, 133, 15, ICE)
+            elif _mon_run and _differs and mon_pick:   # target edited while running -> offer a switch
+                text(monoB, "[ENTER] switch to the picked set", 40, 133, 15, ICE)
+            if bk.monitor_inventory()[3]:      # background read of the cards running
+                text(monoB, "reading cards...", W - 260, 133, 15, ICE)
+            if not mon_cards and (bk.monitor_inventory()[3] or mon_inv_ver < 1):
+                text(monoB, "reading cards...", 40, 180, 22, ICE)
+            elif not mon_cards:
                 text(monoB, "no monitor-capable card detected", 40, 180, 22, WARN)
                 text(mono, "plug in a monitor-capable USB Wi-Fi card (MT7921AU / RTL8812AU)",
                      40, 214, 18, DIM)
@@ -3908,38 +4285,140 @@ def main():
             else:
                 # column headers
                 _hy = 150
-                for _cx, _cl in ((60, "MODEL"), (300, "PHY / IFACE"), (500, "USB PORT"),
+                for _cx, _cl in ((40, "PICK"), (84, "MODEL"), (300, "PHY / IFACE"), (500, "USB PORT"),
                                  (650, "CLASS"), (812, "LINK"), (900, "CHANS"), (1040, "CYCLE")):
                     text(mono, _cl, _cx, _hy, 15, C(120, 140, 160, 255))
                 draw_line(40, _hy + 22, W - 40, _hy + 22, EDGE)
                 _rows_fit = max(1, (H - 176 - (_hy + 36)) // 48)
-                mon_scroll = min(mon_scroll, max(0, len(mon_cards) - _rows_fit))
+                # cursor + scroll follow each other within the visible window
+                mon_sel = max(0, min(mon_sel, len(mon_cards) - 1))
+                if mon_sel < mon_scroll: mon_scroll = mon_sel
+                elif mon_sel >= mon_scroll + _rows_fit: mon_scroll = mon_sel - _rows_fit + 1
+                mon_scroll = max(0, min(mon_scroll, max(0, len(mon_cards) - _rows_fit)))
                 for i, c in enumerate(mon_cards[mon_scroll:mon_scroll + _rows_fit]):
+                    _idx = mon_scroll + i
                     ry = _hy + 36 + i * 48
+                    if _idx == mon_sel:          # highlight the cursor row
+                        draw_rectangle(24, ry - 4, W - 48, 44, C(34, 211, 219, 26))
+                        draw_rectangle(24, ry - 4, 3, 44, TEAL)
                     _pc = plan["per_card"].get(c["phy"], {"channels": [], "cycle_ms": 0})
                     _qual = c["qualified"]
                     _ex = c.get("excluded", "")
-                    text(monoB, (c["model"] or "?")[:20], 60, ry, 19,
+                    _nodrv = str(c.get("phy", "")).startswith("usb:")      # plugged in, no driver
+                    _pick_ok = bk.monitor_pick_check(c)[0]  # the backend is the single rule
+                    _picked = (c["phy"], c.get("mac", "")) in mon_pick
+                    if _pick_ok or _picked:      # checkbox on pickable cards and on any pick
+                        text(monoB, "[x]" if _picked else "[ ]", 40, ry, 18,
+                             SUCCESS if _picked else DIM)
+                    text(monoB, (c["model"] or "?")[:18], 84, ry, 19,
                          DIM if _ex else (SUCCESS if _qual else WARN))
-                    if _qual and c.get("driver"):
-                        text(mono, c["driver"][:12], 60 + int(tw(monoB, (c["model"] or "?")[:20], 19)) + 10,
-                             ry + 3, 14, DIM)
+                    _mx = 84 + int(tw(monoB, (c["model"] or "?")[:18], 19)) + 10
+                    _pm = mon_pin_mode.get(c["phy"])      # [P] pin band mode: show PIN 2.4 / PIN 5
+                    if _pm and _mx < 288:
+                        _plbl = "PIN " + _pm
+                        text(monoB, _plbl, _mx, ry + 2, 15, ICE)
+                        _mx += int(tw(monoB, _plbl, 15)) + 10
+                    if _pref_phy and c["phy"] == _pref_phy and _mx < 288:   # the remembered host card
+                        text(monoB, "PREFERRED", _mx, ry + 2, 14, ICE)
+                        _mx += int(tw(monoB, "PREFERRED", 14)) + 10
+                    if c["phy"] in _run_phys and _mx < 288:                 # a card in the running test
+                        text(monoB, "ACTIVE", _mx, ry + 2, 14, SUCCESS)
+                        _mx += int(tw(monoB, "ACTIVE", 14)) + 10
+                    if _qual and c.get("driver") and _mx < 288:
+                        text(mono, c["driver"][:12], _mx, ry + 3, 14, DIM)
                     text(mono, "%s / %s" % (c["phy"], c["iface"]), 300, ry, 17, TXT)
                     text(mono, (c["usb_port"] or "built-in")[:16], 500, ry, 17, DIM)
-                    _nodrv = str(c.get("phy", "")).startswith("usb:")      # plugged in, no driver
                     text(monoB, "NO DRIVER" if _nodrv else ("SUPPORTED" if _qual else "candidate"),
                          650, ry, 15, DANGER if _nodrv else (SUCCESS if _qual else WARN))
                     text(monoB, "UP" if c["up"] else "DOWN", 812, ry, 16,
                          SUCCESS if c["up"] else DIM)
                     text(monoB, "%d" % len(_pc["channels"]), 900, ry, 18, TEAL)
                     text(mono, "%d ms" % _pc["cycle_ms"], 1040, ry, 17, ICE)
-                    # second line: the channels this card would hop, or why it is left out
-                    if _ex:
-                        _xl = "NOT USED: " + _ex
+                    # second line: live per-card state while the test runs; after it, the
+                    # card's final state until the result is cleared; else the plan / why left out
+                    _cst = _mon_cstat.get(c["phy"])
+                    _l2 = None; _c2 = DIM
+                    if _mon_run and _cst:
+                        _reason = _cst.get("reason")
+                        if _reason:              # the card dropped out mid-test: say how it ended
+                            _rs = _cst.get("state", "")
+                            if _rs == "gone":
+                                _l2 = "UNPLUGGED: %s" % _reason; _c2 = WARN
+                            elif _rs == "restored":
+                                _l2 = "STOPPED: %s - restored" % _reason; _c2 = WARN
+                            elif _rs == "needs_restore":
+                                _l2 = "STOPPED: %s - NOT restored yet (retried when the test ends)" % _reason
+                                _c2 = DANGER
+                            else:                # restoring right now
+                                _l2 = "STOPPED: %s - restoring..." % _reason; _c2 = WARN
+                        else:
+                            _cs = _cst.get("state", "?")
+                            _cf = _cst.get("freq")
+                            _frl = (" %d MHz" % _cf) if _cf else ""
+                            if _cs == "hopping":
+                                _l2 = "HOPPING" + _frl + " - %d hops" % _cst.get("hops", 0); _c2 = SUCCESS
+                                _crx = _cst.get("rx") or {}       # M3 receive readout per card
+                                if _crx.get("state") == "failed":
+                                    _l2 += " - RX OFF: " + (_crx.get("why") or "unknown"); _c2 = WARN
+                                elif _crx.get("state") == "on":
+                                    _obs = int(_crx.get("obs", 0))
+                                    _drp = _crx.get("drops") or {}
+                                    # an unsupported driver: frames arrive but carry no channel/flags
+                                    if (_obs == 0 and int(_crx.get("frames", 0)) >= 20
+                                            and (int(_drp.get("no_flags", 0)) > 0
+                                                 or int(_drp.get("no_channel", 0)) > 0)):
+                                        _l2 += " - RX: driver gives no channel/flags info"; _c2 = WARN
+                                    else:
+                                        _l2 += " - RX %d obs" % _obs
+                                    _lost = int(_crx.get("lost", 0)) + int(_crx.get("overflow", 0))
+                                    if _lost > 0:
+                                        _l2 += " - lost %d" % _lost; _c2 = WARN
+                            elif _cs == "ready":
+                                _l2 = "READY" + _frl; _c2 = SUCCESS
+                            elif _cs in ("checking", "preparing"):
+                                _l2 = _cs.upper() + "..."; _c2 = ICE
+                            elif _cs == "restoring":
+                                _l2 = "RESTORING..."; _c2 = WARN
+                            elif _cs == "restored":
+                                _l2 = "RESTORED"; _c2 = DIM
+                            elif _cs == "elsewhere":
+                                _l2 = "RESTORED ELSEWHERE - not verified"; _c2 = WARN
+                            elif _cs == "error":
+                                _l2 = "ERROR: " + (_cst.get("last_error") or "unknown"); _c2 = DANGER
+                            elif _cs == "needs_restore":
+                                _l2 = "NEEDS RESTORE: " + (_cst.get("last_error") or ""); _c2 = DANGER
+                            else:
+                                _l2 = _cs.upper(); _c2 = DIM
+                    elif bk.monitor_pending_restore(c["phy"]):   # blocked restore, retried in bg
+                        _l2 = "RESTORE PENDING - retried in the background"; _c2 = DANGER
+                    elif _outcome and _cst:      # final state of the card from the last test
+                        _cs = _cst.get("state", "")
+                        _le = _cst.get("last_error") or ""
+                        if _cs == "gone":
+                            _l2 = "UNPLUGGED"; _c2 = DIM
+                        elif _cs == "restored":  # its final word, whatever error came before
+                            _l2 = "RESTORED"; _c2 = DIM
+                        elif _cs == "elsewhere":  # another restore removed its journal
+                            _l2 = "RESTORED ELSEWHERE - not verified"; _c2 = WARN
+                        elif _cs == "needs_restore":
+                            _l2 = "NEEDS RESTORE: " + (_le or "unknown"); _c2 = DANGER
+                        elif _cs == "error":     # refused before any change
+                            _l2 = "NOT STARTED: " + (_le or "unknown"); _c2 = WARN
+                        else:
+                            _l2 = "UNCHANGED"; _c2 = DIM
+                    if _l2 is not None:          # measured with monoB, the font it is drawn with
+                        _fs = 14
+                        while _fs > 10 and tw(monoB, _l2, _fs) > W - 120: _fs -= 1
+                        while len(_l2) > 10 and tw(monoB, _l2, _fs) > W - 120:
+                            _l2 = _l2[:-6] + "..."
+                        text(monoB, _l2, 84, ry + 22, _fs, _c2)
+                    elif _ex:
+                        _xl = ("NO DRIVER - [D] loads it until reboot" if _nodrv
+                               else "NOT USED: " + _ex)
                         _xs = 14
                         while _xs > 10 and tw(mono, _xl, _xs) > W - 100:   # keep the hint whole
                             _xs -= 1
-                        text(mono, _xl, 60, ry + 22, _xs, WARN)
+                        text(mono, _xl, 84, ry + 22, _xs, DANGER if _nodrv else WARN)
                     else:
                         _cl = chplan.ranges(_pc["channels"]) or "-"
                         _bands = {chplan.BAND_24: (1,), chplan.BAND_5: (2,)}.get(mon_band, (1, 2))
@@ -3955,15 +4434,22 @@ def main():
                             _fs -= 1
                         while len(_line) > 10 and tw(mono, _line, _fs) > W - 120:
                             _line = _line[:-6] + "..."
-                        text(mono, _line, 60, ry + 22, _fs, DIM)
+                        text(mono, _line, 84, ry + 22, _fs, DIM)
+                _lb = _hy + 36 + _rows_fit * 48          # just under the card list
                 if len(mon_cards) > _rows_fit:
                     text(mono, "cards %d-%d of %d   [UP/DOWN] scroll" % (
                         mon_scroll + 1, min(len(mon_cards), mon_scroll + _rows_fit), len(mon_cards)),
-                         60, _hy + 36 + _rows_fit * 48, 14, DIM)
+                         W - 360, _lb, 14, DIM)
+                if _pref.get("set") and not _pref_phy:   # preference set but the card is not usable now
+                    _gl = "preferred %s - %s" % (_pref.get("model") or "card",
+                                                 _pref.get("why") or "not available")
+                    while len(_gl) > 10 and tw(mono, _gl, 14) > W - 420: _gl = _gl[:-4] + "..."
+                    text(mono, _gl, 60, _lb, 14, DIM)
 
-                # channel usable/DFS/disabled tally for the chosen band (unique numbers)
+                # channel usable/DFS/disabled tally for the chosen band (unique numbers),
+                # over the picked cards when any are picked (matches the plan above)
                 _uniq = {}                                 # channel -> merged flags (order-independent)
-                for c in mon_cards:
+                for c in _plan_cards:
                     if c.get("excluded"):                  # e.g. the card carrying internet
                         continue
                     for ch in c["channels"]:
@@ -3983,6 +4469,30 @@ def main():
                 draw_rectangle(24, _ty, W - 48, 118, C(9, 13, 20, 235))
                 draw_rectangle_lines_ex(Rectangle(24, _ty, W - 48, 118), 1, EDGE)
                 text(mono, "PLAN TOTAL (%s)" % _band_lbl.get(mon_band, "?"), 44, _ty + 10, 16, TEAL)
+                # M3 wardrive summary (while running or after a test with receive on)
+                _rxtop = _mon_st.get("rx") or {}
+                _rxs = bk.monitor_rx_stats()
+                if _rxtop.get("note"):           # supervisor could not harden receive -> it is off
+                    _wds = "Wardrive off: " + str(_rxtop["note"]); _wdc = WARN
+                elif _rxs.get("on") or _rxs.get("written"):
+                    _new = int(_rxs.get("new", 0))
+                    _wds = "Wardrive: %d new APs, %d updates" % (
+                        _new, max(0, int(_rxs.get("written", 0)) - _new))
+                    if int(_rxs.get("no_fix", 0)) > 0:
+                        _wds += " (%d sightings without GPS fix)" % int(_rxs["no_fix"])
+                    if int(_rxs.get("failed", 0)) > 0:
+                        _wds += " - %d NOT SAVED" % int(_rxs["failed"])
+                    # frames the receiver/game loop had to drop (queue full) -> surface it
+                    _drop = int(_rxtop.get("obs_dropped", 0)) + int(_rxtop.get("game_dropped", 0))
+                    if _drop > 0:
+                        _wds += ", %d dropped" % _drop
+                    _wdc = (WARN if int(_rxs.get("failed", 0)) > 0 or _drop > 0 else SUCCESS)
+                else:
+                    _wds = None
+                if _wds is not None:
+                    _wdsf = 16
+                    while _wdsf > 11 and 640 + tw(monoB, _wds, _wdsf) > W - 44: _wdsf -= 1
+                    text(monoB, _wds, 640, _ty + 10, _wdsf, _wdc)
                 _cov = plan["coverage_pct"]
                 text(monoB, "COVERAGE", 44, _ty + 38, 16, DIM)
                 text(dispB, "%d%%" % _cov, 180, _ty + 30, 28,
@@ -4014,8 +4524,23 @@ def main():
                         text(mono, "... %d more lines - narrow the band [B]" % (len(_ln) - 3),
                              640, _ty + 62 + 3 * 18, 13, DANGER)
 
-            text(mono, "[B] band   [LEFT/RIGHT] dwell +-50ms   [UP/DOWN] cards   [R] re-detect   [ESC] back   // READ-ONLY",
-                 40, H - 34, 16, MAGENTA)
+            # transient hint/warning line (fades after a few seconds); when nothing is
+            # showing there, surface any channel-pin problem from the preview plan
+            if mon_msg and t - mon_msg_t < mon_msg_dur:   # driver results linger (~8 s)
+                _mm = mon_msg
+                while len(_mm) > 10 and tw(monoB, _mm, 15) > W - 80:   # cut to width
+                    _mm = _mm[:-4] + "..."
+                text(monoB, _mm, 40, H - 56, 15, mon_msg_col)
+            elif plan.get("pin_issues"):
+                _pi = "PIN: " + "; ".join(plan["pin_issues"])
+                while len(_pi) > 10 and tw(monoB, _pi, 15) > W - 80:
+                    _pi = _pi[:-4] + "..."
+                text(monoB, _pi, 40, H - 56, 15, WARN)
+            _ft = ("[SPC] pick  [P] pin  [ENTER] switch  [S] start/stop  [X] forget pref  "
+                   "[B] band  [LT/RT] dwell  [W] wardrive  [D] driver  [R] detect")
+            _ffs = 15
+            while _ffs > 12 and tw(mono, _ft, _ffs) > W - 60: _ffs -= 1
+            text(mono, _ft, 40, H - 34, _ffs, MAGENTA)
 
         if wl_screen:
             draw_rectangle(0, 0, W, H, C(4, 7, 12, 255))
@@ -4584,8 +5109,11 @@ def main():
             draw_rectangle(0, 0, W, H, C(3, 5, 9, 205))
             _busy = bk.flash_busy()
             _mods = quit_modules if not _busy else []
+            _qnote = "" if _busy else bk.monitor_quit_note()   # a running multi-card test
+            _dy = 22 if _qnote else 0                          # extra room for the note line
             bw = 560          # wide enough for "loot stays on the SD card" either way
-            bhh = 158 + (58 if _mods else 0) + (34 if (quit_can_restore and not _busy) else 0)
+            bhh = (158 + (58 if _mods else 0)
+                   + (34 if (quit_can_restore and not _busy) else 0) + _dy)
             bx = (W - bw) // 2; byv = (H - bhh) // 2
             cyber_panel(bx, byv, bw, bhh, MAGENTA)
             gtext(dispB, "QUIT WatchDogsGo?", bx + 32, byv + 28, 30, HI, 1)
@@ -4600,22 +5128,96 @@ def main():
                     text(mono, "ACTIVE MODULES:  " + "   ".join(_mods), bx + 32, byv + 68, 17, WARN)
                     text(mono, "Power them down before leaving?", bx + 32, byv + 92, 15, DIM)
                     _ry = byv + 122
+                else:
+                    text(mono, "no active modules   -   loot stays on the SD card",
+                         bx + 32, byv + 74, 16, DIM)
+                    _ry = byv + 106
+                if _qnote:
+                    text(mono, _qnote, bx + 32, _ry - 18, 15, WARN)
+                _ry += _dy
+                if _mods:
                     gtext(dispB, "[Y] OFF & QUIT", bx + 32, _ry, 22, MAGENTA, 1)
                     gtext(dispB, "[L] LEAVE ON", bx + 300, _ry, 22, TEAL, 1)
                 else:
-                    text(mono, "no active modules   ·   loot stays on the SD card",
-                         bx + 32, byv + 74, 16, DIM)
-                    _ry = byv + 106
                     gtext(dispB, "[Y] QUIT", bx + 32, _ry, 22, MAGENTA, 1)
                 if quit_can_restore:
                     gtext(dispB, "[R] RESTORE PRE-LAUNCH", bx + 32, _ry + 34, 20, ICE, 1)
                 _fy = byv + bhh - 26
-                text(mono, "[N] cancel   ·   loot stays on the SD card", bx + 32, _fy, 13, GHOST)
+                text(mono, "[N] cancel   -   loot stays on the SD card", bx + 32, _fy, 13, GHOST)
             else:
-                text(mono, "no active modules   ·   loot stays on the SD card",
+                text(mono, "no active modules   -   loot stays on the SD card",
                      bx + 32, byv + 74, 16, DIM)
-                gtext(dispB, "[Y] YES", bx + 32, byv + 106, 26, MAGENTA, 1)
-                gtext(dispB, "[N] NO", bx + bw - 150, byv + 106, 26, TEAL, 1)
+                if _qnote:
+                    text(mono, _qnote, bx + 32, byv + 96, 15, WARN)
+                gtext(dispB, "[Y] YES", bx + 32, byv + 106 + _dy, 26, MAGENTA, 1)
+                gtext(dispB, "[N] NO", bx + bw - 150, byv + 106 + _dy, 26, TEAL, 1)
+
+        # MULTI-CARD MONITOR confirm modal (Y/N) — start / switch / load driver / forget preferred
+        if mon_confirm is not None:
+            draw_rectangle(0, 0, W, H, C(3, 5, 9, 205))
+            if mon_confirm[0] == "start":
+                bw, bhh = 660, 210; bx = (W - bw) // 2; byv = (H - bhh) // 2
+                _pn = mon_confirm[1] or ("", "")        # (refuse_why, warn_line) from the power gate
+                # count only the picks that are still pickable right now
+                _nstart = sum(1 for c in mon_cards
+                              if (c["phy"], c.get("mac", "")) in mon_pick and bk.monitor_pick_check(c)[0])
+                cyber_panel(bx, byv, bw, bhh, TEAL)
+                gtext(dispB, "START MONITOR TEST?", bx + 32, byv + 24, 28, HI, 1)
+                text(mono, "Put %d card(s) into monitor mode and hop channels?" % _nstart,
+                     bx + 32, byv + 70, 16, WARN)
+                text(mono, ("Only AP observations go to wardrive (no raw frames); nothing is sent."
+                            if bk.monitor_rx_wanted() else "Nothing is captured or sent."),
+                     bx + 32, byv + 94, 15, DIM)
+                text(mono, "Your internet card is never touched.", bx + 32, byv + 114, 15, DIM)
+                if _pn[0]:                              # under-voltage now -> [Y] will not start
+                    _pl = _pn[0]
+                    while len(_pl) > 10 and tw(monoB, _pl, 15) > bw - 64: _pl = _pl[:-4] + "..."
+                    text(monoB, _pl, bx + 32, byv + 138, 15, DANGER)
+                elif _pn[1]:
+                    _pl = _pn[1]
+                    while len(_pl) > 10 and tw(monoB, _pl, 15) > bw - 64: _pl = _pl[:-4] + "..."
+                    text(monoB, _pl, bx + 32, byv + 138, 15, WARN)
+            elif mon_confirm[0] == "switch":
+                bw, bhh = 720, 212; bx = (W - bw) // 2; byv = (H - bhh) // 2
+                _pn = mon_confirm[1] or ("", "")
+                _oldset = mon_confirm[2] if len(mon_confirm) > 2 else []
+                _newset = mon_confirm[3] if len(mon_confirm) > 3 else []
+                cyber_panel(bx, byv, bw, bhh, ICE)
+                gtext(dispB, "SWITCH CARDS?", bx + 32, byv + 24, 28, HI, 1)
+                _swl = "%s  ->  %s" % (", ".join(_oldset) or "-", ", ".join(_newset) or "-")
+                _swfs = 17
+                while _swfs > 11 and tw(monoB, _swl, _swfs) > bw - 64: _swfs -= 1
+                text(monoB, _swl, bx + 32, byv + 68, _swfs, WARN)
+                text(mono, "Receiving pauses a few seconds; the wardrive session continues.",
+                     bx + 32, byv + 96, 15, DIM)
+                if _pn[0]:
+                    _pl = _pn[0]
+                    while len(_pl) > 10 and tw(monoB, _pl, 15) > bw - 64: _pl = _pl[:-4] + "..."
+                    text(monoB, _pl, bx + 32, byv + 122, 15, DANGER)
+                elif _pn[1]:
+                    _pl = _pn[1]
+                    while len(_pl) > 10 and tw(monoB, _pl, 15) > bw - 64: _pl = _pl[:-4] + "..."
+                    text(monoB, _pl, bx + 32, byv + 122, 15, WARN)
+            elif mon_confirm[0] == "clearpref":
+                bw, bhh = 640, 182; bx = (W - bw) // 2; byv = (H - bhh) // 2
+                _prefm = bk.monitor_preferred(mon_cards).get("model") or ""
+                cyber_panel(bx, byv, bw, bhh, WARN)
+                gtext(dispB, "FORGET PREFERRED CARD?", bx + 32, byv + 24, 26, HI, 1)
+                text(mono, "Forget the preferred host card%s?" % (
+                     " (" + _prefm + ")" if _prefm else ""), bx + 32, byv + 74, 16, WARN)
+                text(mono, "The host Wi-Fi scan goes back to its default choice.",
+                     bx + 32, byv + 100, 15, DIM)
+            else:
+                bw, bhh = 640, 188; bx = (W - bw) // 2; byv = (H - bhh) // 2
+                _dvm = mon_confirm[2] if len(mon_confirm) > 2 else ("this card", "")
+                cyber_panel(bx, byv, bw, bhh, WARN)
+                gtext(dispB, "LOAD CARD DRIVER?", bx + 32, byv + 24, 28, HI, 1)
+                text(mono, "Load the in-kernel driver %s for this %s until the next reboot?"
+                     % (_dvm[1] or "module", _dvm[0] or "card"),
+                     bx + 32, byv + 74, 16, WARN)
+                text(mono, "No system file is changed.", bx + 32, byv + 100, 15, DIM)
+            gtext(dispB, "[Y] YES", bx + 32, byv + bhh - 46, 26, SUCCESS, 1)
+            gtext(dispB, "[N] NO", bx + bw - 150, byv + bhh - 46, 26, TEAL, 1)
 
         # RESTORE-DATA confirm modal (Y/N)
         if confirm_restore:

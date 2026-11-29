@@ -118,8 +118,8 @@ class LootManager:
         # once per session (the session dir is fixed for this manager's lifetime).
         self._wd_lock = threading.Lock()
         self._wd_lines: Optional[List[str]] = None   # full file cache, lazy
-        self._wd_index: dict = {}                     # mac -> (line_idx, rssi)
-        self._wd_nopos: set = set()                   # macs whose row has no GPS position yet
+        self._wd_index: dict = {}                     # (mac, type) -> (line_idx, rssi)
+        self._wd_nopos: set = set()                   # (mac, type) whose row has no GPS position yet
 
         # Serialises MeshCore node CSV read-modify-write (dedup + position upgrade).
         self._mc_lock = threading.Lock()
@@ -1080,6 +1080,46 @@ class LootManager:
         return not (lat == 0.0 and lon == 0.0) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0
 
     @staticmethod
+    def _csv_cols(line: str):
+        try:
+            return next(csv.reader([line]))
+        except Exception:
+            return None
+
+    @staticmethod
+    def _csv_line(cols) -> str:
+        buf = io.StringIO()
+        csv.writer(buf, lineterminator="\n").writerow(cols)
+        return buf.getvalue()
+
+    @classmethod
+    def _fill_ssid(cls, old_line: str, new_row: str):
+        """The OLD row with the new row's SSID (and auth) when the old one has no
+        name and the new one has; else None (nothing to learn). Only between rows
+        of the same Type (a BLE name never names a Wi-Fi AP, nor the reverse)."""
+        si, ai, ti = wigle.IDX["SSID"], wigle.IDX["AuthMode"], wigle.IDX["Type"]
+        old, new = cls._csv_cols(old_line), cls._csv_cols(new_row)
+        if not old or not new or len(old) <= ti or len(new) <= ti or old[ti] != new[ti]:
+            return None
+        if old[si].strip() or not new[si].strip():
+            return None
+        old[si], old[ai] = new[si], new[ai]
+        return cls._csv_line(old)
+
+    @classmethod
+    def _carry_ssid(cls, old_line: str, new_row: str) -> str:
+        """new_row, but with the old row's SSID (and auth) if the new one is hidden
+        and both rows are of the same Type."""
+        si, ai, ti = wigle.IDX["SSID"], wigle.IDX["AuthMode"], wigle.IDX["Type"]
+        old, new = cls._csv_cols(old_line), cls._csv_cols(new_row)
+        if not old or not new or len(old) <= ti or len(new) <= ti or old[ti] != new[ti]:
+            return new_row
+        if new[si].strip() or not old[si].strip():
+            return new_row
+        new[si], new[ai] = old[si], old[ai]
+        return cls._csv_line(new)
+
+    @staticmethod
     def _carry_first_seen(old_line: str, new_row: str) -> str:
         """Return new_row with its FirstSeen replaced by old_line's, so replacing a
         row with a stronger sighting keeps the ORIGINAL first-detection time. If the
@@ -1124,15 +1164,22 @@ class LootManager:
                         continue
                     if not parts:
                         continue
+                    key = self._wd_key(parts[0], parts)
                     try:
-                        index[parts[0]] = (i, int(parts[rssi_idx]))
+                        index[key] = (i, int(parts[rssi_idx]))
                     except (ValueError, IndexError):
-                        index[parts[0]] = (i, -100)
+                        index[key] = (i, -100)
                     if not self._row_has_pos(parts):
-                        nopos.add(parts[0])
+                        nopos.add(key)
         self._wd_lines = lines
         self._wd_index = index
         self._wd_nopos = nopos
+
+    @staticmethod
+    def _wd_key(mac: str, parts) -> tuple:
+        """One wardrive row per (MAC, Type): a BLE device and a Wi-Fi AP that share
+        a MAC never replace each other. Type is the last column in every format."""
+        return (str(mac).strip().upper(), str(parts[-1]).strip().upper() if parts else "")
 
     def _wardrive_upsert(self, key_mac: str, new_row: str, rssi_val: int) -> bool:
         """Dedup wardriving.csv by MAC (column 0): one row per BSSID, the strongest
@@ -1146,10 +1193,13 @@ class LootManager:
         Returns True if a row was written."""
         path = self._session / "wardriving.csv"
         rssi_idx = wigle.IDX["RSSI"]
+        self._wd_last_fail = False              # set when this call could NOT write (disk)
         try:
-            has_pos = self._row_has_pos(next(csv.reader([new_row])))
+            new_parts = next(csv.reader([new_row]))
+            has_pos = self._row_has_pos(new_parts)
         except Exception:
-            has_pos = False
+            new_parts, has_pos = [], False
+        key = self._wd_key(key_mac, new_parts)
         with self._wd_lock:
             if self._wd_lines is None:
                 try:
@@ -1158,19 +1208,26 @@ class LootManager:
                     # Existing file unreadable: keep the cache uninitialised and
                     # retry next sighting rather than overwrite the route (#4).
                     log.error("wardriving.csv unreadable, keeping route pending: %s", exc)
+                    self._wd_last_fail = True
                     return False
-            prev = self._wd_index.get(key_mac)
+            prev = self._wd_index.get(key)
             if prev is not None:
                 old_idx, old_rssi = prev
-                old_nopos = key_mac in self._wd_nopos
+                old_nopos = key in self._wd_nopos
                 # A row saved without a GPS fix (indoors, cold GPS) takes the first
                 # sighting that has a position, whatever its RSSI; a positioned row is
                 # never traded for one without a position.
                 if not (has_pos and old_nopos):
-                    if rssi_val <= old_rssi:
-                        return False  # existing observation is stronger or equal
-                    if not has_pos and not old_nopos:
-                        return False
+                    keep_old = rssi_val <= old_rssi or (not has_pos and not old_nopos)
+                    if keep_old:
+                        # the stored sighting stays - but a NAME learned now (e.g. a
+                        # probe response for a hidden beacon) fills its empty SSID
+                        named = self._fill_ssid(self._wd_lines[old_idx], new_row)
+                        if named is None:
+                            return False  # existing observation is stronger or equal
+                        new_row, rssi_val = named, old_rssi
+                # a hidden sighting never erases a name the stored row already has
+                new_row = self._carry_ssid(self._wd_lines[old_idx], new_row)
                 # Preserve the original FirstSeen when a stronger/positioned sighting
                 # replaces the row — the first detection time must not jump forward
                 # to "now" just because the signal got stronger later (#25).
@@ -1181,11 +1238,12 @@ class LootManager:
                     self._atomic_write_lines(path, new_lines)
                 except OSError as exc:
                     log.error("Cannot update wardriving CSV: %s", exc)
+                    self._wd_last_fail = True
                     return False      # disk unchanged -> index unchanged
                 self._wd_lines = new_lines
-                self._wd_index[key_mac] = (old_idx, rssi_val)
+                self._wd_index[key] = (old_idx, rssi_val)
                 if has_pos:
-                    self._wd_nopos.discard(key_mac)
+                    self._wd_nopos.discard(key)
                 return True
             # new BSSID — O(1) append, no full rewrite
             fresh = not self._wd_lines
@@ -1211,13 +1269,14 @@ class LootManager:
                         raise
             except OSError as exc:
                 log.error("Cannot save wardriving row: %s", exc)
+                self._wd_last_fail = True
                 return False          # not on disk -> not in the index either
             if fresh:
                 self._wd_lines = [self._WIGLE_PRE_HEADER, self._WIGLE_HEADER]
-            self._wd_index[key_mac] = (len(self._wd_lines), rssi_val)
+            self._wd_index[key] = (len(self._wd_lines), rssi_val)
             self._wd_lines.append(new_row)
             if not has_pos:
-                self._wd_nopos.add(key_mac)
+                self._wd_nopos.add(key)
             return True
 
     def save_wardriving_network(self, network: Network) -> bool:
@@ -1279,6 +1338,37 @@ class LootManager:
         except (ValueError, IndexError):
             rssi_val = -100
         return self._wardrive_upsert(parts[0], buf.getvalue(), rssi_val)
+
+    def append_wardrive_observed(self, raw_row: str, pos, seen: datetime) -> str:
+        """Multi-card monitor (M3): like append_wardrive_wigle, but the position and
+        time are those of the moment the frame was HEARD (picked by the caller from
+        the GPS history), not of now. `pos` = (lat, lon, alt, accuracy) or None for
+        no fix - then the row has no position, exactly like any no-fix sighting.
+        Returns 'written', 'same' (the stored sighting stays) or 'failed'."""
+        if not self._session_active:
+            return "failed"
+        try:
+            parts = next(csv.reader([raw_row.strip()]))
+        except Exception:
+            return "failed"
+        I = wigle.IDX
+        if len(parts) < len(wigle.HEADER_COLS) or ":" not in parts[0]:
+            return "failed"
+        lat, lon, alt, accuracy = pos if pos else (0.0, 0.0, 0.0, 0.0)
+        parts[I["FirstSeen"]] = seen.strftime("%Y-%m-%d %H:%M:%S")
+        parts[I["CurrentLatitude"]] = f"{lat}"
+        parts[I["CurrentLongitude"]] = f"{lon}"
+        parts[I["AltitudeMeters"]] = f"{alt}"
+        parts[I["AccuracyMeters"]] = f"{accuracy}"
+        buf = io.StringIO()
+        csv.writer(buf, lineterminator="\n").writerow(parts)
+        try:
+            rssi_val = int(parts[I["RSSI"]])
+        except (ValueError, IndexError):
+            return "failed"               # M3 writes measured signals only
+        if self._wardrive_upsert(parts[0], buf.getvalue(), rssi_val):
+            return "written"
+        return "failed" if self._wd_last_fail else "same"
 
     def save_scan_results(self, networks: List[Network]) -> None:
         """Save scan results as CSV. fsync'd."""

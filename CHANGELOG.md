@@ -12,6 +12,29 @@ minor versions.
 
 ---
 
+## [0.12.0] — 2026-11-29
+
+This release turns the Multi-Card Monitor into a working (still experimental) feature: several USB Wi-Fi cards at once, a band split between them, access-point observations to the wardrive and switching cards while it runs. Menus and the update window are easier to read.
+
+### Added
+
+- Multi-Card Monitor test mode (SYSTEM > Multi-Card Monitor): picked USB cards (MT7921AU, RTL8812AU) go to monitor mode and hop channels. A separate root supervisor owns the cards and puts each one back exactly as it found it on stop, on quit, after a crash or after an unclean exit (journal in `/run/watchdogs-ng/radio/`). Nothing is transmitted.
+- **[W]** saves access-point observations (BSSID, name, security, frequency, signal) from beacons and probe responses to the normal `wardriving.csv`, GPS-tagged. No client data and no raw frames are kept.
+- **[P]** band pins: cards pinned to the same band share it in blocks (two cards on 2.4 GHz get channels 1-7 and 8-13), up to 4 per band.
+- Preferred host card: a one-card test that runs makes that card the preferred one (also used by the normal host Wi-Fi scan); **[X]** forgets it. A missing preferred card is reported instead of silently using another radio.
+- Switching while a test runs: pick another set and press **[ENTER]**; the old cards are put back first, the wardrive session continues.
+- **[D]** loads the in-kernel driver for a supported card that has none (until reboot), e.g. RTL8812AU with `rtw88_8812au`.
+- Power warning before starting two or more cards on uConsole power; a start is refused while the board reports under-voltage.
+
+### Changed
+
+- Larger text in the TAB menu and in the update window; the changelog in the update window wraps to the screen width and scrolls with UP/DOWN.
+- Map HUD readability: overlays get dark backings, status chips no longer run under the profile badge, mode tags stay readable over map labels, the zoom and cluster hints are brighter.
+
+### Removed
+
+- The static `LoRa:IDLE` text in the status bar (the header shows the real LoRa state) and the duplicate `[TAB] MENU` overlay.
+
 ## [0.10.6] — 2026-11-24
 
 This release expands offline map coverage and identifies device models on the proximity radar.

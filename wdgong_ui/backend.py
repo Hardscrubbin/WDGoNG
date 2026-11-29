@@ -14,7 +14,9 @@ Env overrides:
   WDGO_PORT     force an ESP32 serial device instead of auto-detect
 """
 
+import collections
 import csv
+import datetime
 import json
 import os
 import re
@@ -63,6 +65,14 @@ BADGE_HUD = {
 }
 
 import re as _re
+
+# M3 (multi-card receive): fix history and observation checks
+RADIO_SAVE_QUIT_S = 2.0          # quit waits this long for radio.json (preferred card, matrix)
+MON_GPS_KEEP_S = 15.0
+MON_GPS_HIST_MAX = 128
+MON_FIX_MAX_AGE_S = 2.0
+MON_OBS_ITEMS_MAX = 256
+_BSSID_RE = _re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
 _BLE_RE = _re.compile(r"^([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\s+(-?\d+)\s*(.*)$")
 # firmware list format: "1. 02:00:00:00:00:01  RSSI: -80 dBm"  [optional trailing name/tag]
 _BLE_LIST_RE = _re.compile(
@@ -204,7 +214,7 @@ class Backend:
         self._scan_done_pulse = False   # one-shot WiFi-scan-finished flag for UI
         self._wardrive = None           # "scan_networks"/"scan_bt" => host-loop wardriving (legacy)
         self._wardrive_serial = None    # "wifi"/"bt"/"all" => firmware serial-wardrive streaming
-        self._wd_seen = set()           # MACs seen this loot session (live new-detection + XP gate)
+        self._wd_seen = set()           # (MAC, Type) seen this loot session (live new-detection + XP gate)
         # radios: ESP32 (serial) and/or a host Wi-Fi card (AC1200). The matrix routes
         # each Wi-Fi function to a radio; with one radio present it all resolves to it.
         try:
@@ -216,6 +226,42 @@ class Backend:
             self._radio = None
             self._radio_boot_msg = ""
         self._host_wifi = None          # watchdogs.host_wifi.HostWifi, built on demand
+        # Host Wi-Fi card ownership (multi-card M2): every function that changes a
+        # card's mode/channel holds the WHOLE phy (in-process lease + system flock).
+        self._mon = None                # watchdogs.monitor_cards.MonitorSession
+        self._mon_inv = (0, [], True, False)   # (version, cards, iw_ok, reading)
+        self._mon_starting = False      # a start is being checked in the background
+        self._mon_cancel = False        # STOP pressed while that check ran
+        self._mon_start_err = ""        # why the last start did not happen
+        self._mon_switch = None         # M4: a running switch of the card set (dict)
+        self._mon_run_key = None        # M4: (picks, band pins) the running test uses
+        self._mon_inv_gen = 0           # bumps with every published inventory (a late read is dropped)
+        self._mon_start_inv = {}        # the inventory the last start read (phy -> card)
+        self._mon_switch_result = ("", None)   # (text, ok) of the last switch
+        self._drv_loading = False       # a [D] driver load is running
+        self._drv_result = (0, True, "")  # (sequence, ok, message) of the last [D]
+        self._mon_lock = threading.Lock()
+        self._recover_thread = None
+        self._mon_rx_want = False            # M3: next test also feeds the wardrive
+        self._mon_rx_session = ""            # the run whose observations are written
+        self._mon_rx = {}                    # counters of the current receive run
+        self._mon_gps_hist = collections.deque(maxlen=MON_GPS_HIST_MAX)
+        self._mon_gps_lock = threading.Lock()
+        self._mon_gps_seq = 0                # last GPS fix/loss event copied
+        self._mon_gps_src = None             # which GpsManager those events came from
+        self._mon_gps_synced = 0.0           # the history is complete up to this moment
+        try:
+            from watchdogs import radio_lease
+            self._leases = radio_lease.LeaseTable()
+        except Exception:               # demo / no watchdogs package: no host-card functions
+            self._leases = None
+        # a previous run that died mid-session left cards changed: put them back
+        # BEFORE any radio function may start (they all check _radio_recovering).
+        # If the threads cannot be started right now (e.g. a task limit), poll()
+        # retries until they run - the card functions stay blocked meanwhile.
+        self._radio_recovering = self._leases is not None
+        self._radio_boot_pending = self._leases is not None
+        self._radio_boot()
         self._cluster = False           # cluster-core serial mode active
         self._cluster_nodes = {}        # mac -> node telemetry dict (from CNODE lines)
         self._cluster_joins = []        # pending JOIN MACs awaiting operator ACCEPT
@@ -960,6 +1006,8 @@ class Backend:
         """Call once per frame: drain serial + GPS, route lines, refresh loot."""
         if not HAVE_BACKEND:
             return
+        if getattr(self, "_radio_boot_pending", False):
+            self._radio_boot()                 # recovery threads could not start yet: retry
         self._adsb_rx_log()
         if self.serial and self.serial.is_open:
             try:
@@ -1090,6 +1138,8 @@ class Backend:
                                 pass
             except Exception:
                 pass
+        if self._mon_rx_session:
+            self._mon_gps_sample()             # right AFTER the GPS was parsed this frame
         # OTA: periodically re-check GitHub for a newer game version (every 30 min)
         if not self._game_busy and time.time() - self._game_check_t > 1800:
             self.check_game_update()
@@ -1177,6 +1227,27 @@ class Backend:
         # else — a quit right after an XP gain must not lose it (the periodic
         # save only runs every 5s). save_xp is atomic (tmp + fsync + rename).
         self._stopping = True
+        # multi-card monitor + host-card scan: the game changed / holds those cards,
+        # so EVERY quit mode (LEAVE ON too - that is about the AIO rails) ends them.
+        # First, before any wait; the supervisor restores even if we give up
+        # waiting (it is in its own session and sees our pipe close).
+        try:
+            if self.monitor_active():
+                self._term("[SYS] restoring the multi-card monitor cards...", "warn")
+            self._monitor_quit()
+        except Exception:
+            pass
+        try:                                       # radio settings changed just before quit
+            if self._radio is not None and hasattr(self._radio, "flush") \
+                    and not self._radio.flush(RADIO_SAVE_QUIT_S):
+                self._term("[SYS] radio settings not saved in time - the last change may be lost", "warn")
+        except Exception:
+            pass
+        try:
+            if self._host_wifi is not None:
+                self._host_wifi.stop()
+        except Exception:
+            pass
         # a LoRa rail write already in flight finishes now, BEFORE the quit: from
         # here on only the quit path may write the rail (see _aio_lora)
         with Backend._LORA_RAIL_LOCK:
@@ -1233,6 +1304,20 @@ class Backend:
                 if held:
                     self._mesh_switching = False
         # 'leave' -> leave all hardware exactly as it is (OS closes our fds on exit)
+        try:
+            _end = time.monotonic() + 20.0             # ONE budget for every wait below
+            if self._mon is not None and not self._mon.wait(20.0):
+                self._term("[SYS] the cards are still being restored in the background", "warn")
+            # the start-up recovery hands its leftovers to the background loop: let it
+            # finish first, then wake that loop for its final try and wait for it
+            _rt = getattr(self, "_recover_thread", None)
+            if _rt is not None:
+                _rt.join(max(0.0, _end - time.monotonic()))
+            _late = getattr(self, "_late", None)
+            if _late is not None:                      # LAST: one final try for pending cards
+                _late.finish(max(0.0, _end - time.monotonic()))
+        except Exception:
+            pass
         try:
             if self.loot:
                 self.loot.close()
@@ -1647,35 +1732,934 @@ class Backend:
         except Exception:
             return ""
 
-    # ---- M1 multi-card monitor PREVIEW (read-only, no listening) ----------
-    # Pure inventory + plan computation. Touches no radio, starts no capture.
-    def monitor_cards(self) -> list:
-        """Read-only list of monitor-capable host Wi-Fi cards (see
-        radio_detect.monitor_cards). Returns [] on any failure/non-Linux."""
-        try:
-            from watchdogs import radio_detect
-            return radio_detect.monitor_cards()
-        except Exception:
-            return []
-
-    def monitor_iw_ok(self) -> bool:
-        """False when the `iw` tool is missing (then no card's channels can be read)."""
-        try:
-            from watchdogs import radio_detect
-            return radio_detect.iw_available()
-        except Exception:
-            return False
-
+    # ---- Multi-card monitor (SYSTEM > Multi-Card Monitor) --------------------
+    # Test mode: picked cards go to monitor mode and hop channels, nothing is
+    # captured yet. A root supervisor process owns the cards (see
+    # watchdogs/monitor_supervisor.py); every call here returns at once.
     def monitor_plan(self, cards, band, dwell_ms, pins=None) -> dict:
-        """Compute the passive multi-card channel plan for already-fetched
-        `cards` (see channel_plan.split_plan). Pure math, no side effects."""
+        """The channel plan the test would really tune for `cards` (no DFS /
+        no-IR / disabled channels). Pure math, no side effects."""
         try:
             from watchdogs import channel_plan as chplan
-            return chplan.split_plan(cards, band=band, dwell_ms=dwell_ms, pins=pins)
+            tuned = chplan.tune_cards(cards)
+            pins, issues = self._pins_for(tuned, pins)
+            plan = chplan.split_plan(tuned, band=band, dwell_ms=dwell_ms, pins=pins)
+            plan["pin_issues"] = issues + plan.get("pin_issues", [])
+            return plan
         except Exception:
             return {"band": band, "dwell_ms": dwell_ms, "per_card": {},
                     "covered": [], "requested": [], "total_usable": [], "coverage_pct": 0,
                     "max_cycle_ms": 0, "unassignable": [], "pin_issues": []}
+
+    @staticmethod
+    def _pins_for(tuned, pins):
+        """pins as the planner wants them. {phy: "2.4"|"5"} (band pins from the
+        screen) -> channel_plan.band_pins (cards on one band share it in contiguous
+        blocks); {phy: [channel numbers]} is passed through. -> (pins, issues)."""
+        if not pins:
+            return {}, []
+        if all(isinstance(v, str) for v in pins.values()):
+            from watchdogs import channel_plan as chplan
+            picked = {c["phy"] for c in tuned}
+            # one order for the preview AND the start (ties in band_pins go by order):
+            # by card identity, so the same card always gets the same block
+            ordered = sorted(tuned, key=lambda c: ((c.get("usb_id") or ""), (c.get("mac") or ""),
+                                                   (c.get("usb_serial") or ""), c["phy"]))
+            return chplan.band_pins(ordered, {p: m for p, m in pins.items() if p in picked})
+        return pins, []
+
+    # -- power: one gate for [S] and for a switch (M4) --------------------------
+    def _power_gate(self, n_cards: int) -> tuple:
+        """(refuse_why, warn_line). Refuse only while the board reports
+        under-voltage NOW (get_throttled bit 0); no telemetry is not a refusal.
+        2+ cards -> a warning line (several USB radios on uConsole power)."""
+        warn = ("%d cards on uConsole power - use a powered USB hub if it resets" % n_cards
+                if n_cards >= 2 else "")
+        t = self._throttled()
+        if t is None:
+            return "", (warn + " (no power telemetry)" if warn else "")
+        if t & 0x1:
+            return "under-voltage right now - the cards were not started (use a powered hub)", warn
+        if t & 0x10000 and warn:
+            warn += " (under-voltage was seen since boot)"
+        return "", warn
+
+    def monitor_preferred(self, cards) -> dict:
+        """For the screen: {'phy': the inventory card that is the preferred host card
+        ('' when none / absent / ambiguous), 'set': a preference exists, 'model',
+        'why': why it is not usable now ('' when fine)}."""
+        if self._radio is None or not getattr(self._radio, "host_card", None):
+            return {"phy": "", "set": False, "model": "", "why": ""}
+        c, why = self._radio.pick_host(cards)
+        return {"phy": c["phy"] if c else "", "set": True,
+                "model": self._radio.host_card.get("model", ""), "why": why}
+
+    def monitor_clear_pref(self) -> None:
+        """Forget the preferred host card (the host scan goes back to its default)."""
+        if self._radio is not None:
+            self._radio.clear_host_pref(persist="async")   # in memory now, file in the background
+
+    def monitor_power_note(self, n_cards: int) -> tuple:
+        """For the start / switch dialog: (refuse_why, warn_line)."""
+        return self._power_gate(n_cards)
+
+    @staticmethod
+    def _throttled():
+        """vcgencmd get_throttled as an int, None when not available."""
+        import shutil
+        import subprocess
+        exe = shutil.which("vcgencmd") or ("/usr/bin/vcgencmd" if os.path.exists("/usr/bin/vcgencmd") else "")
+        if not exe:
+            return None
+        try:
+            r = subprocess.run([exe, "get_throttled"], capture_output=True, text=True, timeout=2)
+            m = re.search(r"throttled=(0x[0-9a-fA-F]+)", r.stdout or "")
+            return int(m.group(1), 16) if m else None
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+
+    def _radio_boot(self) -> None:
+        """Start the recovery coordinator and the start-up recovery (once). If a
+        thread cannot be started now, poll() calls this again on a later frame."""
+        if not getattr(self, "_radio_boot_pending", False):
+            return
+        try:
+            self._late_recovery()          # the recovery coordinator (kept once it runs)
+        except Exception:
+            return
+        if self._recover_thread is None:
+            try:
+                th = threading.Thread(target=self._radio_recover, daemon=True, name="radio-recover")
+                th.start()
+            except Exception:
+                return                     # only this part is retried on a later frame
+            self._recover_thread = th
+        self._radio_boot_pending = False
+
+    def _radio_recover(self) -> None:
+        """Start-up: undo what a previous run left on the cards (journals in /run).
+        ONE attempt here; whatever is left goes straight to the background
+        coordinator, so a quit always finds every pending card there."""
+        try:
+            from watchdogs import monitor_supervisor as ms
+            if os.geteuid() == 0:
+                notes, left = [], []
+                try:
+                    notes = ms.reap_orphans()      # a hung supervisor of a dead game
+                    try:
+                        notes += ms.recover_orphans()
+                    except Exception as exc:
+                        notes.append("radio recovery error: %s" % exc)
+                finally:
+                    left = ms.pending_journals()
+                    if left:                       # whatever happened: keep trying in the background
+                        self._late_recovery().watch(left)
+                for n in notes:
+                    self._term("[MON] " + n, "warn")
+                for p in left:
+                    self._term("[MON] %s: restore still pending - the card stays blocked "
+                               "until it is restored (retrying in the background)" % p, "warn")
+                if notes and self._radio is not None:
+                    # the inventory read at launch may have seen our monitor vif
+                    from watchdogs import radio_detect
+                    self._radio.detect = radio_detect.detect()
+        except Exception as exc:
+            self._term("[MON] radio recovery failed: %s" % exc, "warn")
+        finally:
+            self._radio_recovering = False
+
+    def _late_recovery(self):
+        """The one background recovery coordinator of this game process."""
+        if getattr(self, "_late", None) is None:
+            from watchdogs.monitor_cards import LateRecovery
+            self._late = LateRecovery(msg=lambda t, l="raw": self._term(t, l))
+        return self._late
+
+    def monitor_session(self):
+        if self._mon is None:
+            from watchdogs.monitor_cards import MonitorSession
+            self._mon = MonitorSession(self._leases, msg=lambda t, l="raw": self._term(t, l),
+                                       late=self._late_recovery())
+            self._mon.on_obs = self._monitor_obs
+        return self._mon
+
+    # ---- M3: AP announcements from the monitor cards -> wardrive -------------
+    def monitor_rx_wanted(self) -> bool:
+        return bool(getattr(self, "_mon_rx_want", False))
+
+    def monitor_set_rx(self, on: bool) -> str:
+        """The player's choice for the NEXT test (frozen while one runs)."""
+        if self.monitor_active():
+            return "stop the test first - the choice is fixed for a running test"
+        self._mon_rx_want = bool(on)
+        return ""
+
+    def monitor_rx_stats(self) -> dict:
+        st = getattr(self, "_mon_rx", None) or {}
+        return dict(st, on=bool(getattr(self, "_mon_rx_session", "")) and self.monitor_running())
+
+    def _mon_gps_sample(self) -> None:
+        """Copy the GPS manager's fix / loss events (each timed when it was PARSED)
+        into the monitor's history, in time order. Called in poll() right after the
+        GPS is parsed (same thread); records up to which moment the history is
+        complete - a frame newer than that gets no position at all."""
+        g = self.gps
+        with self._mon_gps_lock:
+            now = time.monotonic()
+            h = self._mon_gps_hist
+            if g is not None and id(g) != getattr(self, "_mon_gps_src", None):
+                self._mon_gps_src, self._mon_gps_seq = id(g), 0
+            try:
+                evs = (g.fix_events(getattr(self, "_mon_gps_seq", 0))
+                       if g is not None and hasattr(g, "fix_events") else [])
+            except Exception:
+                evs = []
+            for seq, t, pos in evs:
+                self._mon_gps_seq = seq
+                if h and t < h[-1][0]:
+                    continue                     # never back in time
+                if pos is None:
+                    if h and h[-1][1] is None:
+                        continue
+                    h.append((t, None))
+                else:
+                    lat, lon, alt, hdop = pos
+                    h.append((t, (round(lat, 7), round(lon, 7), round(alt, 1),
+                                  round(hdop * 5.0, 1) if hdop < 99 else 0.0)))
+            try:
+                valid = bool(g is not None and g.has_valid_fix)
+            except Exception:
+                valid = False
+            if not valid and h and h[-1][1] is not None:
+                # lost without a timed event (aged out by the backend, GPS object
+                # gone): the exact moment is unknown, so the whole stretch since
+                # the previous sync counts as without a position
+                h.append((max(getattr(self, "_mon_gps_synced", 0.0), h[-1][0]), None))
+            self._mon_gps_synced = now
+            while h and now - h[0][0] > MON_GPS_KEEP_S:
+                h.popleft()
+
+    def _fix_at(self, t: float):
+        """The position valid at monotonic time `t`, or None: the newest history
+        entry not after t must be a fix (not a loss) and at most 2 s older than t.
+        A fix that came after t never applies (no margin into the future), and a
+        frame newer than the last sync of the history gets none (a loss parsed
+        after that sync would not be in it yet)."""
+        with self._mon_gps_lock:
+            if t > getattr(self, "_mon_gps_synced", 0.0):
+                return None
+            for e in reversed(self._mon_gps_hist):
+                if e[0] <= t:
+                    if e[1] is None or t - e[0] > MON_FIX_MAX_AGE_S:
+                        return None
+                    return e[1]
+        return None
+
+    def _monitor_obs(self, session: str, card: str, items: list, live=None) -> None:
+        """Called on the monitor's consumer thread with one batch of a card.
+        `live()` is the run's own state: False once it was stopped / ended -
+        checked again under the loot lock right before each write."""
+        from watchdogs import host_wifi, monitor_rx
+        st = self._mon_rx
+        live = live or (lambda: True)
+        if not session or session != getattr(self, "_mon_rx_session", "") or not live():
+            st["stale"] = st.get("stale", 0) + len(items)
+            return
+        guard = lambda: (session == getattr(self, "_mon_rx_session", "")  # noqa: E731
+                         and not self._stopping and live())
+        self.ensure_session()
+        for it in items[:MON_OBS_ITEMS_MAX]:
+            try:
+                b, s, a, m = it["b"], it["s"], it["a"], it["m"]
+                ok = (isinstance(b, str) and _BSSID_RE.match(b) and isinstance(s, str) and len(s) <= 128
+                      and a in monitor_rx.AUTH_LABELS and isinstance(m, list) and 1 <= len(m) <= 3
+                      and all(isinstance(x, list) and len(x) == 4 and isinstance(x[0], int)
+                              and -110 <= x[0] <= -1 and isinstance(x[1], int) and 2400 <= x[1] <= 7125
+                              and isinstance(x[2], (int, float)) and isinstance(x[3], (int, float))
+                              for x in m))
+            except (KeyError, TypeError):
+                ok = False
+            if not ok:
+                st["invalid"] = st.get("invalid", 0) + 1
+                continue
+            pick, pos = None, None
+            for x in sorted(m, key=lambda x: -x[0]):           # the strongest sample with a fix
+                p = self._fix_at(x[2])
+                if p is not None:
+                    pick, pos = x, p
+                    break
+            if pick is None:
+                pick = max(m, key=lambda x: x[0])               # no fix then: no position at all
+                st["no_fix"] = st.get("no_fix", 0) + 1
+            r, f, tr, ts = pick
+            # FirstSeen from the KERNEL's receive time (a later clock step cannot
+            # move it); the monotonic time only picks the fix
+            seen = datetime.datetime.fromtimestamp(ts)
+            line = host_wifi.wigle_row({"bssid": b, "ssid": s, "auth": a, "rssi": r, "freq": f,
+                                        "channel": host_wifi._freq_to_channel(f)}, "").strip()
+            fresh = (b, "WIFI") not in self._wd_seen
+            res = self._ingest_wardrive_row(line, False, stamp={"pos": pos, "seen": seen, "guard": guard})
+            if res == "written":
+                st["written"] = st.get("written", 0) + 1
+                if fresh and (b, "WIFI") in self._wd_seen:
+                    st["new"] = st.get("new", 0) + 1
+            elif res == "failed":
+                st["failed"] = st.get("failed", 0) + 1
+            elif res == "closed":
+                st["stale"] = st.get("stale", 0) + 1
+
+    def monitor_status(self) -> dict:
+        """UI snapshot: {state, cards:{phy:{state,mon,freq,hops,errors,last_error,
+        reason}}, error, restored, failed, outcome}. state: idle|recovering|starting|
+        preparing|running|stopping|failed|needs_restore. `outcome` = the result of
+        the last finished test {kind, text} (kind: ok|cancelled|start_failed|
+        stopped_early|needs_restore|crashed) until the player dismisses it."""
+        if self._mon is None:
+            st = {"state": "recovering" if self._radio_recovering else "idle", "cards": {},
+                  "error": "", "restored": [], "failed": [], "outcome": None}
+        else:
+            st = self._mon.status()
+        if self._mon_starting and not self.monitor_running():
+            st.update(state="starting", error="", outcome=None)
+        elif self._mon_start_err and not self.monitor_running():
+            st.update(state="failed", error=self._mon_start_err,
+                      outcome={"kind": "start_failed", "text": "not started: " + self._mon_start_err})
+        if self._radio_recovering and st["state"] == "idle":
+            st["state"] = "recovering"
+        return st
+
+    def monitor_clear_outcome(self) -> None:
+        """The player dismissed the last result ([R] / a new start / reopening)."""
+        self._mon_start_err = ""
+        if self._mon is not None:
+            self._mon.clear_outcome()
+
+    def monitor_running(self) -> bool:
+        """The supervisor of a test exists (preparing, hopping or restoring)."""
+        return self._mon is not None and self._mon.active
+
+    def monitor_active(self) -> bool:
+        """A test is being checked, running or restoring: the plan is locked."""
+        return self._mon_starting or self.monitor_running()
+
+    def monitor_pending_restore(self, phy: str) -> bool:
+        """The card still waits for its restore (blocked; retried in the background)."""
+        try:
+            from watchdogs import monitor_supervisor as ms
+            return ms.pending_restore(ms.RUN_DIR, phy)
+        except Exception:
+            return False
+
+    def monitor_pick_check(self, card, own_run=None) -> tuple:
+        """(ok, why): may the player pick this card for the test? `why` says what
+        to do when not (the screen shows it as is). own_run (a switch, before the
+        current run is stopped): that run's OWN journal does not block its card.
+        Default: the running test (its cards stay pickable as the target of a switch);
+        once that run has ended, any journal blocks again."""
+        if own_run is None and self._mon is not None:
+            cur = self._mon.current_run()
+            own_run = cur if cur is not None and not cur.done.is_set() else None
+        phy = str(card.get("phy", ""))
+        if phy.startswith("usb:"):
+            return False, ("no driver - press [D] to load %s" % card.get("driver_module", "it")
+                           if card.get("can_load") else card.get("excluded") or "no driver")
+        if self.monitor_pending_restore(phy) and not self._journal_of_run(phy, own_run):
+            return False, "still being restored - it is retried in the background"
+        if card.get("excluded"):
+            return False, card["excluded"]
+        if not card.get("usb"):
+            return False, "built-in card - only USB cards are used"
+        if not card.get("qualified"):
+            return False, "%s is not supported by the test yet (MT7921AU / RTL8812AU)" % (
+                card.get("model") or "this card")
+        return True, ""
+
+    def monitor_driver_offer(self, card):
+        """(model, module) when [D] can load a driver for this NO DRIVER card, else None."""
+        if str(card.get("phy", "")).startswith("usb:") and card.get("can_load"):
+            return card.get("model", "card"), card.get("driver_module", "")
+        return None
+
+    def monitor_quit_note(self) -> str:
+        """One line for the quit dialog while a test runs ('' otherwise)."""
+        if self.monitor_active():
+            return "multi-card test: it is stopped and the cards are restored"
+        return ""
+
+    # The card inventory runs `iw` / `lsusb` / `ip` (seconds in the worst case),
+    # so it is read in the background; the screen shows the newest snapshot.
+    def monitor_refresh(self) -> None:
+        if self._mon_inv[3]:
+            return
+        self._mon_inv = self._mon_inv[:3] + (True,)
+        with self._mon_lock:
+            gen = self._mon_inv_gen
+
+        def run():
+            try:
+                from watchdogs import radio_detect
+                cards, iw = radio_detect.monitor_cards(), radio_detect.iw_available()
+            except Exception:
+                cards, iw = [], False
+            with self._mon_lock:
+                if self._mon_inv_gen == gen:          # nothing newer was published meanwhile
+                    self._mon_inv_gen += 1
+                    self._mon_inv = (self._mon_inv[0] + 1, cards, iw, False)
+                else:                                 # overtaken (e.g. a switch): keep the newer
+                    self._mon_inv = self._mon_inv[:3] + (False,)
+        try:
+            threading.Thread(target=run, daemon=True, name="mon-inventory").start()
+        except RuntimeError:
+            self._mon_inv = self._mon_inv[:3] + (False,)   # nothing running: [R] works again
+
+    def monitor_inventory(self):
+        """(version, cards, iw_ok, reading) - version grows with every finished read."""
+        return self._mon_inv
+
+    def _monitor_precheck(self, picks, running_only: bool) -> str:
+        """The quick reasons a start is refused ('' = may go on)."""
+        if self._stopping or self._leases is None:
+            return "quitting" if self._stopping else "not available"
+        if self._radio_recovering:
+            return "radio recovery still running - try again in a moment"
+        if self.monitor_running() if running_only else self.monitor_active():
+            return "the monitor is already running"
+        if not picks:
+            return "pick at least one card first ([SPACE])"
+        if os.geteuid() != 0:
+            return "needs root (start the game with run_ui.sh)"
+        return ""
+
+    def monitor_start(self, picks, band, dwell_ms, rx=None, pins=None, bound=None) -> str:
+        """Start the test on the cards the player picked: picks = [(phy, mac)].
+        Quick checks here; the inventory re-read and the start itself run in the
+        background (the result shows in monitor_status()). '' = accepted."""
+        why = self._monitor_precheck(picks, running_only=False)
+        if why:
+            return why
+        self.monitor_clear_outcome()
+        self._mon_starting = True
+        self._mon_cancel = False
+
+        def run():
+            try:
+                why = self._monitor_start_now(picks, band, dwell_ms,
+                                              self.monitor_rx_wanted() if rx is None else bool(rx),
+                                              pins=pins)
+            except Exception as exc:
+                why = str(exc)
+            if why == "cancelled":                # STOP during the check: not an error
+                why = ""
+            self._mon_start_err = why
+            self._mon_starting = False
+            if why:
+                self._term("[MON] not started: %s" % why, "warn")
+            elif len(picks) == 1 and tuple(picks[0]) not in (bound or ()):
+                from watchdogs import radio_arbiter
+                inv = self._mon_start_inv or {}
+                c = inv.get(picks[0][0])
+                if c is not None and self._unique_now(radio_arbiter.card_key(c), inv):
+                    self._remember_if_hopping(picks[0][0])   # twins are never remembered
+        try:
+            threading.Thread(target=run, daemon=True, name="mon-start").start()
+        except RuntimeError as exc:
+            self._mon_starting = False
+            return "could not start right now (%s) - try again" % exc
+        return ""
+
+    def _monitor_start_now(self, picks, band, dwell_ms, rx=False, pins=None,
+                           keep_rx=False, deadline=None) -> str:
+        """Re-reads the inventory, accepts only supported USB cards that are free,
+        and gives each a tunable channel list from the plan. '' = started.
+        keep_rx (a switch): the wardrive counters of this monitor visit go on, only
+        the run id changes. deadline (monotonic): no start after it."""
+        pins_in = pins
+        why = self._monitor_precheck(picks, running_only=True)
+        if why:
+            return why
+        why = self._power_gate(len(picks))[0]
+        if why:
+            return why
+        from watchdogs import radio_detect, channel_plan as chplan
+        from watchdogs import monitor_supervisor as ms
+        for phy, _mac in picks:                 # a card still being restored stays blocked
+            if ms.pending_restore(ms.RUN_DIR, phy):
+                return "%s is still being restored (retrying in the background)" % phy
+        inv = {c["phy"]: c for c in radio_detect.monitor_cards()}
+        self._mon_start_inv = inv                # the start's own read (preference: unique there)
+        sel = []
+        for phy, mac in picks:
+            c = inv.get(phy)
+            if c is None or (mac and c.get("mac") != mac):
+                return "%s changed since the list was read - press [R]" % phy
+            ok, why = self.monitor_pick_check(c)
+            if not ok:
+                return "%s: %s" % (phy, why)
+            sel.append(c)
+        tuned = chplan.tune_cards(sel)
+        pins, issues = self._pins_for(tuned, pins)
+        if issues:
+            return "pin: " + "; ".join(issues)
+        plan = chplan.split_plan(tuned, band=band, dwell_ms=dwell_ms, pins=pins)
+        cards = []
+        for c in sel:
+            freqs = chplan.freqs_for(c, plan["per_card"].get(c["phy"], {}).get("channels", []))
+            if not freqs:
+                return "%s gets no channel in this band (DFS/no-IR channels are left out)" % c["phy"]
+            iface = c["iface"] if c["iface"] in c.get("ifaces", []) else (c.get("ifaces") or [""])[0]
+            cards.append({"phy": c["phy"], "mac": c.get("mac", ""), "iface": iface,
+                          "driver": c.get("driver", ""), "usb_port": c.get("usb_port", ""),
+                          "freqs": freqs})
+        sess = self.monitor_session()         # built outside the lock (imports)
+        if rx:
+            self.ensure_session()
+            self.ensure_gps("Multi-card")
+        why = self._power_gate(len(cards))[0]  # last read, just before the publication
+        if why:
+            return why
+        with self._mon_lock:                  # vs close() / STOP: no start once they began
+            why = ("quitting" if self._stopping else "cancelled" if self._mon_cancel
+                   else "timed out" if deadline is not None and time.monotonic() >= deadline
+                   else sess.start(cards, plan["dwell_ms"], rx=rx))
+            if not why:
+                if not keep_rx:
+                    self._mon_rx = {}
+                self._mon_rx_session = sess.status().get("session", "") if rx else ""
+                self._mon_run_key = self.monitor_set_key(picks, pins_in)
+        if not why:
+            self._term("[MON] multi-card test on %s (monitor + channel hop%s)"
+                       % (", ".join(c["phy"] for c in cards),
+                          ", AP observations to wardrive" if rx else ", no capture"), "tx")
+            self.set_status("Multi-card monitor test on %d card(s)" % len(cards))
+        return why
+
+    @staticmethod
+    def _unique_now(key, cards_by_phy) -> bool:
+        """`key` (a full card identity) belongs to exactly one card of that read."""
+        from watchdogs import radio_arbiter
+        return bool(key) and sum(1 for c in (cards_by_phy or {}).values()
+                                 if radio_arbiter.card_key(c) == key) == 1
+
+    def _remember_locked(self, run, cards_by_phy: dict) -> bool:
+        """Under _mon_lock: when `run` is the current, not stopped run with exactly
+        one hopping card, that card becomes the preferred one - IN MEMORY only
+        (radio_arbiter keeps the state; the caller saves it in the background,
+        outside the lock, with save_async())."""
+        if (self._radio is None or self._mon is None or self._mon.current_run() is not run
+                or run.cancel.is_set() or run.done.is_set() or len(run.lease.phys) != 1):
+            return False
+        phy = run.lease.phys[0]
+        st = self._mon.status()
+        card = cards_by_phy.get(phy)
+        if (st.get("cards") or {}).get(phy, {}).get("state") == "hopping" and card is not None:
+            return self._radio.set_host_pref(card, persist="none")
+        return False
+
+    def _remember_if_hopping(self, phy: str, wait_s: float = 20.0) -> None:
+        """A one-card test that really runs makes that card the preferred host card
+        (radio_arbiter: also what the host scan uses). Never on a refused /
+        stopped start; a card without a readable MAC is not remembered."""
+        sess, end = self._mon, time.monotonic() + wait_s
+        run = sess.current_run() if sess is not None else None
+        while run is not None and time.monotonic() < end and not run.done.is_set():
+            st = sess.status() if sess.current_run() is run else {}
+            cs = (st.get("cards") or {}).get(phy, {}).get("state")
+            if cs == "hopping":
+                with self._mon_lock:          # tied to THIS run; a Stop meanwhile wins
+                    decision = self._remember_locked(run, self._mon_start_inv or {})
+                if decision:
+                    self._radio.save_async()
+                return
+            if cs in ("error", "gone", "restored", "needs_restore"):
+                return
+            time.sleep(0.25)
+
+    @staticmethod
+    def _journal_of_run(phy: str, run) -> bool:
+        """The journal of `phy` belongs to `run` (same session AND that run's
+        supervisor pid) - any other journal keeps blocking."""
+        if run is None or run.proc is None or run.done.is_set() or phy not in run.lease.phys:
+            return False
+        try:
+            from watchdogs import monitor_supervisor as ms
+            with open(ms.journal_path(ms.RUN_DIR, phy)) as f:
+                d = json.load(f)
+            if not isinstance(d, dict):
+                return False
+            return d.get("session") == run.session and int(d.get("sup_pid") or 0) == run.proc.pid
+        except (OSError, ValueError, TypeError, AttributeError):
+            return False
+
+    # -- M4: switch the running test to another set of cards --------------------
+    SWITCH_BUDGET_S = 40.0
+    _SWITCH_DONE = ("restored", "gone", "untouched")
+
+    @staticmethod
+    def monitor_card_key(card):
+        """The card's full identity (USB id, permanent MAC, serial) or None."""
+        from watchdogs import radio_arbiter
+        return radio_arbiter.card_key(card)
+
+    @staticmethod
+    def monitor_remap(old_cards, cards, picks: set, pin_mode: dict, pin_key: dict, parked: dict,
+                      bound: set = None) -> None:
+        """The screen's picks / band pins after a new inventory (in place). A card on
+        another phy now (re-plug, a switch) keeps its pick and pin only when exactly
+        ONE card has its FULL identity (USB id + MAC + serial). A pick in `bound`
+        (made while a twin shared its identity) and a pin whose key is None are bound
+        to their plug: kept while that phy is there, dropped when it is gone - never
+        moved. A pin of an absent card is PARKED by identity, back on a unique match."""
+        from watchdogs import radio_arbiter
+        key = radio_arbiter.card_key
+        bound = bound if bound is not None else set()
+        count = {}
+        for c in cards:
+            k = key(c)
+            if k:
+                count[k] = count.get(k, 0) + 1
+        by_key = {key(c): c["phy"] for c in cards if key(c) and count[key(c)] == 1}
+        new_key = {c["phy"]: key(c) for c in cards}
+        old_key = {c["phy"]: key(c) for c in (old_cards or [])}
+        for pk in list(picks):
+            k = None if pk in bound else old_key.get(pk[0])
+            if pk[0] in new_key and (k is None or new_key[pk[0]] == k):
+                continue                        # still here (bound or the same card)
+            picks.discard(pk)                   # gone / another card on that phy now
+            bound.discard(pk)
+            if k and by_key.get(k):
+                picks.add((by_key[k], pk[1]))
+        for phy in list(pin_mode):
+            k = pin_key.get(phy)
+            if phy in new_key and (k is None or new_key[phy] == k):
+                continue
+            mode = pin_mode.pop(phy)
+            pin_key.pop(phy, None)
+            if k:
+                parked[k] = mode                # a bound pin (k None) is simply dropped
+        for k, mode in list(parked.items()):
+            phy = by_key.get(k)
+            if phy and phy not in pin_mode:
+                pin_mode[phy] = mode
+                pin_key[phy] = k
+                del parked[k]
+        # a twin seen NOW (even after the pick) binds the pick / pin to its plug for good
+        shared = {phy for phy, k in new_key.items() if k and count.get(k, 0) > 1}
+        for pk in picks:
+            if pk[0] in shared or new_key.get(pk[0]) is None:
+                bound.add(pk)
+        for phy in pin_mode:
+            if phy in shared or new_key.get(phy) is None:
+                pin_key[phy] = None
+
+    @staticmethod
+    def monitor_set_key(picks, pins) -> tuple:
+        """Comparable key of a card set: (picks, band pins of the picked cards)."""
+        pk = frozenset(tuple(p) for p in (picks or []))
+        phys = {p for p, _m in pk}
+        pn = tuple(sorted((p, m) for p, m in (pins or {}).items() if isinstance(m, str) and p in phys))
+        return (pk, pn)
+
+    def monitor_running_degraded(self) -> bool:
+        """A card of the running set dropped out (error / gone / restored) while the
+        others go on - re-applying the same set is then a real change."""
+        if not self.monitor_running():
+            return False
+        cs = (self.monitor_status().get("cards") or {})
+        return any((v or {}).get("state") in ("error", "gone", "restored", "needs_restore") for v in cs.values())
+
+    def monitor_running_key(self):
+        """The set the running test was started / switched with; None when no test runs."""
+        return self._mon_run_key if self.monitor_running() else None
+
+    def monitor_switch_status(self) -> dict:
+        """{'step': ''|'stopping'|'restoring'|'checking'|'starting', 'from', 'to',
+        'result': last result text, 'ok': bool|None}."""
+        sw = self._mon_switch
+        return {"step": sw["step"] if sw else "", "from": sw["from"] if sw else [],
+                "to": sw["to"] if sw else [], "result": self._mon_switch_result[0],
+                "ok": self._mon_switch_result[1]}
+
+    def monitor_switch(self, picks, band, dwell_ms, pins=None, bound=None) -> str:
+        """Replace the running set of cards with `picks` ([(phy, mac)]), keeping
+        the wardrive visit. Order: quick checks of the new set -> publish the
+        operation -> stop the old set -> every old card confirmed back -> fresh
+        inventory -> start the new set. '' = accepted (watch monitor_switch_status)."""
+        from watchdogs import radio_arbiter
+        sess = self.monitor_session()
+        inv = {c["phy"]: c for c in self._mon_inv[1]}
+        with self._mon_lock:
+            if self._stopping:
+                return "quitting"
+            if self._mon_starting:
+                return "a start or a switch is already in progress"
+            run = sess.current_run()
+            if run is None or run.done.is_set():
+                return "no test is running - [S] starts one"
+        if not picks:
+            return "pick at least one card first ([SPACE])"
+        if pins and not all(isinstance(v, str) for v in pins.values()):
+            return "a switch takes band pins only"
+        targets = []
+        for phy, mac in picks:
+            c = inv.get(phy)
+            if c is None or (mac and c.get("mac") != mac):
+                return "%s changed since the list was read - press [R]" % phy
+            ok, why = self.monitor_pick_check(c, own_run=run)
+            if not ok:
+                return "%s: %s" % (phy, why)
+            tok = self._leases.holder_token(phy) if self._leases is not None else None
+            if tok is not None and tok != run.lease.token:
+                return "%s is in use by %s" % (phy, self._leases.owner_of(phy))
+            targets.append(c)
+        from watchdogs import channel_plan as chplan
+        tuned = chplan.tune_cards(targets)
+        pmap, issues = self._pins_for(tuned, pins)
+        if issues:
+            return "pin: " + "; ".join(issues)
+        plan = chplan.split_plan(tuned, band=band, dwell_ms=dwell_ms, pins=pmap)
+        for c in targets:
+            if not chplan.freqs_for(c, plan["per_card"].get(c["phy"], {}).get("channels", [])):
+                return "%s gets no channel in this band (DFS/no-IR channels are left out)" % c["phy"]
+        kcount = {}
+        for c in inv.values():
+            k = radio_arbiter.card_key(c)
+            if k:
+                kcount[k] = kcount.get(k, 0) + 1
+        # a card whose identity a twin shares is found again on the SAME phy only
+        bound = set(tuple(b) for b in (bound or ()))
+        want = [((radio_arbiter.card_key(c) if kcount.get(radio_arbiter.card_key(c)) == 1
+                  and (c["phy"], c.get("mac", "")) not in bound else None),
+                 c["phy"], c.get("mac", "")) for c in targets]
+        pin_ident = {}
+        if pins and all(isinstance(v, str) for v in pins.values()):
+            pin_ident = {i: pins[phy] for i, (ident, phy, _m) in enumerate(want) if phy in pins}
+        with self._mon_lock:
+            if (self._stopping or self._mon_starting or sess.current_run() is not run
+                    or run.done.is_set() or run.cancel.is_set()
+                    or sess.status().get("state") != "running"):
+                return "the test changed meanwhile (stopped?) - try again"
+            self._mon_starting = True
+            self._mon_cancel = False
+            self._mon_switch_result = ("", None)
+            self._mon_switch = {"step": "stopping", "from": list(run.lease.phys),
+                                "to": [phy for _i, phy, _m in want], "run": run,
+                                "deadline": time.monotonic() + self.SWITCH_BUDGET_S}
+        rx = bool(run.rx)
+        try:
+            threading.Thread(target=self._switch_run, daemon=True, name="mon-switch",
+                             args=(run, want, pin_ident, band, dwell_ms, rx)).start()
+        except RuntimeError as exc:
+            with self._mon_lock:
+                self._mon_starting = False
+                self._mon_switch = None
+            return "could not switch right now (%s) - try again" % exc
+        return ""
+
+    def _switch_run(self, run, want, pin_ident, band, dwell_ms, rx) -> None:
+        sw = self._mon_switch
+        t0 = time.monotonic()
+        result, ok = "", False
+        try:
+            result, ok = self._switch_steps(run, want, pin_ident, band, dwell_ms, rx, sw, t0)
+        except Exception as exc:                  # never leave the operation open
+            result, ok = "switch failed: %s" % exc, False
+        new_run = self._mon.current_run() if self._mon is not None else None
+        decision = False
+        with self._mon_lock:                      # Stop / Quit / the deadline win over success
+            try:
+                if ok and (self._mon_cancel or self._stopping or new_run is None
+                           or new_run.cancel.is_set() or new_run.done.is_set()):
+                    result, ok = "switch stopped", False
+                elif ok and time.monotonic() >= sw["deadline"]:
+                    result, ok = "switch timed out", False
+                last = self._mon_start_inv or sw.get("fresh") or {}   # the newest read: B's own start
+                if ok and len(want) == 1 and want[0][0] and self._unique_now(want[0][0], last):
+                    decision = self._remember_locked(new_run, last)
+                if ok and sw.get("fresh") and sw.get("inv_gen") == self._mon_inv_gen:
+                    self._mon_inv_gen += 1        # the screen gets the inventory the new set uses
+                    self._mon_inv = (self._mon_inv[0] + 1, list(sw["fresh"].values()),
+                                     self._mon_inv[2], self._mon_inv[3])
+            except Exception as exc:              # never leave the operation open
+                decision = False
+                if ok:
+                    result = "%s (could not finish: %s)" % (result, exc)
+            finally:
+                self._mon_starting = False
+                self._mon_switch = None
+                self._mon_switch_result = (result, ok)
+        if decision:
+            self._radio.save_async()
+        if ok and new_run is not None:            # the screen must know the cards that run now
+            known = {c.get("phy") for c in self._mon_inv[1]}
+            if not set(new_run.lease.phys) <= known:
+                self.monitor_refresh()
+        if not ok and new_run is not None and new_run is not run and not new_run.done.is_set():
+            self._mon.stop(new_run)               # only THAT new set (never a later run)
+        self._term("[MON] %s" % result, "tx" if ok else "warn")
+        self.set_status("Multi-card: %s" % result)
+
+    def _find_set(self, cards, want, own_run, pin_ident=None):
+        """Find every card of `want` in `cards`: by its exact full identity, or (no /
+        shared identity) on the same plug only. -> (picks, pins, why)."""
+        from watchdogs import radio_arbiter
+        picks, pins = [], {}
+        for i, (ident, phy, mac) in enumerate(want):
+            if ident:
+                hits = [c for c in cards if radio_arbiter.card_key(c) == ident]
+            else:
+                hits = [c for c in cards if c.get("phy") == phy and c.get("mac", "") == mac]
+            if len(hits) != 1:
+                return [], {}, "%s %s" % (phy, "not found" if not hits else "is ambiguous")
+            ok, why = self.monitor_pick_check(hits[0], own_run=own_run)
+            if not ok:
+                return [], {}, "%s: %s" % (hits[0]["phy"], why)
+            picks.append((hits[0]["phy"], hits[0].get("mac", "")))
+            if pin_ident and i in pin_ident:
+                pins[hits[0]["phy"]] = pin_ident[i]
+        return picks, pins, ""
+
+    def _switch_steps(self, run, want, pin_ident, band, dwell_ms, rx, sw, t0):
+        from watchdogs import radio_arbiter, radio_detect
+        deadline = sw["deadline"]
+        sw["step"] = "checking"
+
+        def stopped_why():
+            if self._stopping or self._mon_cancel:
+                return "switch stopped"
+            if time.monotonic() >= deadline:
+                return "switch timed out"
+            return ""
+        # 0) the new set, read FRESH, before anything is stopped (a card pulled after the
+        #    list was shown must not cost the player the set that runs)
+        why = self._find_set(radio_detect.monitor_cards(), want, run)[2]
+        if why:
+            return "switch not done (the current cards keep running): " + why, False
+        # 1) power, then hand the old set back
+        sw["step"] = "stopping"
+        why = self._power_gate(len(want))[0]
+        if why:
+            return "switch not done: " + why, False
+        if stopped_why():
+            return stopped_why(), False
+        self._mon.stop()
+        sw["step"] = "restoring"
+        while True:
+            why = stopped_why()
+            if why and (self._stopping or time.monotonic() >= deadline):
+                return (why + (" - the old cards are still being restored" if not run.done.is_set() else "")), False
+            st = self._mon.status() if self._mon.current_run() is run else {}
+            res = st.get("results") or {}
+            if run.done.is_set():
+                left = [p for p in run.lease.phys if res.get(p) not in self._SWITCH_DONE]
+                if not left:
+                    break
+                if any(res.get(p) == "elsewhere" for p in left):
+                    return ("switch cancelled: %s restored by another process - not verified"
+                            % ", ".join(p for p in left if res.get(p) == "elsewhere")), False
+            if why:                                   # Stop pressed: the old set restores by itself
+                return why, False
+            time.sleep(0.2)
+        # 2) a fresh inventory: find the new set again by identity (a phy may change)
+        sw["step"] = "checking"
+        with self._mon_lock:
+            sw["inv_gen"] = self._mon_inv_gen     # this read may only be published if nothing newer was
+        cards = radio_detect.monitor_cards()
+        sw["fresh"] = {c["phy"]: c for c in cards}
+        picks, pins, why = self._find_set(cards, want, None, pin_ident)
+        if why:
+            return "switch cancelled after the old cards were put back: %s - press [R]" % why, False
+        why = stopped_why()
+        if why:
+            return why, False
+        # 3) start the new set (published under _mon_lock; Stop / deadline win)
+        sw["step"] = "starting"
+        why = self._monitor_start_now(picks, band, dwell_ms, rx=rx, pins=pins or None,
+                                      keep_rx=True, deadline=deadline)
+        if why:
+            return "switch cancelled after the old cards were put back: %s" % why, False
+        new = self._mon.current_run()
+        # 4) success only once the new set is really up (or it ended without 'ready')
+        phys = [p for p, _m in picks]
+        while True:
+            why = stopped_why()
+            if why:
+                return why, False
+            st = self._mon.status() if self._mon.current_run() is new else {}
+            if new.done.is_set() or st.get("state") in ("idle", "failed", "needs_restore"):
+                return "switch failed: the new set stopped (%s)" % (
+                    st.get("error") or st.get("reason") or "see the card rows"), False
+            cs = st.get("cards") or {}
+            if st.get("state") == "running" and all(cs.get(p, {}).get("state") not in
+                                                     (None, "checking", "preparing", "ready")
+                                                     for p in phys):
+                bad = ["%s: %s" % (p, cs[p].get("last_error") or cs[p].get("state"))
+                       for p in phys if cs[p].get("state") != "hopping"]
+                took = time.monotonic() - t0
+                if len(bad) == len(phys):
+                    return "switch failed: no card of the new set runs (%s)" % "; ".join(bad), False
+                if bad:
+                    return "switched in %.1f s, but %s" % (took, "; ".join(bad)), True
+                return "switched to %s in %.1f s" % (", ".join(phys), took), True
+            time.sleep(0.2)
+
+    def monitor_stop(self) -> None:
+        """Stop + restore the cards (returns at once; the supervisor restores)."""
+        with self._mon_lock:                    # the same lock that publishes a start / switch
+            if self._mon_starting:
+                self._mon_cancel = True         # a start still being checked: drop it
+            run = self.monitor_running()
+            cur = self._mon.current_run() if (run and self._mon is not None) else None
+            if cur is not None and not cur.done.is_set():
+                cur.cancel.set()                # decided HERE: a switch / a preference sees it
+        if run:
+            self._mon.stop()                    # the supervisor is told outside the lock
+            self.set_status("Multi-card monitor: restoring the cards")
+
+    def _monitor_quit(self) -> None:
+        """close(): no new run may start, the current one is told to restore."""
+        with self._mon_lock:
+            if self._leases is not None:
+                self.monitor_session().shutdown()
+
+    def monitor_load_driver(self, usb_port: str, usb_id: str = "") -> None:
+        """[D] on a NO DRIVER card: load the in-kernel driver from the whitelist for
+        the rest of this boot (no system file is changed). Runs in the background;
+        the result is in monitor_driver_result() (and the terminal), and the card
+        list is re-read by itself after a successful load."""
+        if self._drv_loading or self._radio_recovering or self._stopping:
+            self._drv_result = (self._drv_result[0] + 1, False, "busy - try again in a moment")
+            return
+        self._drv_loading = True
+
+        def run():
+            ok, msg = False, ""
+            try:
+                from watchdogs import radio_driver
+                if self._stopping:
+                    return
+                ok, msg = radio_driver.load_for_usb(usb_port, want_id=usb_id,
+                                                    cancelled=lambda: self._stopping)
+            except Exception as exc:
+                ok, msg = False, "driver load failed: %s" % exc
+            finally:
+                self._drv_loading = False
+                if msg:
+                    self._drv_result = (self._drv_result[0] + 1, ok, msg)
+                    self._term("[MON] " + msg, "ok" if ok else "warn")
+                if ok:
+                    self.monitor_refresh()          # show the card with its driver
+        try:
+            threading.Thread(target=run, daemon=True, name="drvload").start()
+        except RuntimeError as exc:
+            self._drv_loading = False
+            self._drv_result = (self._drv_result[0] + 1, False, "could not start: %s - try again" % exc)
+
+    def monitor_driver_loading(self) -> bool:
+        return self._drv_loading
+
+    def monitor_driver_result(self):
+        """(sequence, ok, message) of the last [D] - the sequence grows with each one."""
+        return self._drv_result
 
     def set_wardrive(self, cmd) -> None:
         """Enable continuous wardriving for `cmd` ('scan_networks'/'scan_bt'), or None to stop."""
@@ -1693,11 +2677,26 @@ class Backend:
         ingest writes wardriving.csv."""
         self.ensure_session()
         self.ensure_gps("Wardrive")
+        if kind != "bt" and self._radio is not None and self._radio.matrix.get("wardrive") == "host":
+            try:                                  # the player chose the host card: look again now
+                from watchdogs import radio_detect
+                self._radio.detect = dict(self._radio.detect, host_wifi=radio_detect.host_wifi_ifaces())
+            except Exception:
+                pass
         if kind != "bt" and self._radio is not None and self._radio.resolve("wardrive") == "host":
-            if self._start_host_wifi_scan():
+            why = self._start_host_wifi_scan()
+            if not why:
                 self._wardrive_serial = kind
-                self.set_status("Wardrive %s - host card (%s)" % (kind, self._radio.host_iface()))
+                self.set_status("Wardrive %s - host card (%s)" % (
+                    kind, getattr(self._host_wifi, "iface", "") or self._radio.host_iface()))
                 return
+            if not self._radio.has_esp32() or self._radio.host_card:
+                # no ESP32, or the player chose a card (missing / busy): say so, never
+                # move the wardrive to another radio behind their back
+                self._term("[host-wifi] wardrive not started: %s" % why, "warn")
+                self.set_status("Wardrive not started: %s" % why)
+                return
+            self._term("[host-wifi] %s - wardrive goes to the ESP32" % why, "warn")
         # _wd_seen is NOT reset here: it lives as long as the loot session (reset in
         # ensure_session), so restarting a wardrive or a parallel source (cluster,
         # host card) does not re-award XP or re-count APs already seen this session.
@@ -1708,22 +2707,59 @@ class Backend:
         self._wardrive_serial = kind
         self.set_status("Wardrive (serial) %s - node streaming" % kind)
 
-    def _start_host_wifi_scan(self) -> bool:
-        """Begin a Wi-Fi scan/wardrive on the host card, feeding the normal ingest."""
+    def _start_host_wifi_scan(self) -> str:
+        """Begin a Wi-Fi scan/wardrive on the host card, feeding the normal ingest.
+        Returns '' when started, else why not (the card is held by another game
+        function, not in managed mode, ...)."""
         try:
             from watchdogs.host_wifi import HostWifi
-            iface = self._radio.host_iface()
+            from watchdogs import radio_lease
+            if self._leases is None:
+                return "not available"
+            if self._radio_recovering:
+                return "radio recovery still running"
+            if self._host_wifi is not None and self._host_wifi.active:
+                return ""                                  # already scanning
+            from watchdogs import radio_detect
+            iface, phy, pref_why = self._radio.host_choice(radio_detect.host_wifi_ifaces())
             if not iface:
-                return False
-            self._host_wifi = HostWifi(
-                iface,
-                on_row=lambda row, bt: self._ingest_wardrive_row(row, bt),
-                msg=lambda t, l="raw": self._term(t, l))
-            self._host_wifi.start_scan()
-            return True
+                return pref_why or "no host card"
+            if not phy or self._iface_phy(iface) != phy:
+                return "%s changed meanwhile - try again" % iface
+            try:
+                claim = radio_lease.claim(self._leases, "host Wi-Fi scan", [phy])
+            except radio_lease.Busy as e:
+                return "%s is in use by %s" % (iface, e.owner)
+            if self._iface_phy(iface) != phy:    # renamed / re-plugged between read and claim
+                claim.release()
+                return "%s changed meanwhile - try again" % iface
+            try:
+                hw = HostWifi(
+                    iface,
+                    on_row=lambda row, bt: self._ingest_wardrive_row(row, bt),
+                    msg=lambda t, l="raw": self._term(t, l),
+                    on_exit=claim.release,                 # the card is free once the scan ENDED
+                    phy=phy)
+                started = hw.start_scan()
+            except Exception:
+                claim.release()
+                raise
+            if not started:
+                claim.release()
+                return "%s is not a free managed card" % iface
+            self._host_wifi = hw
+            return ""
         except Exception as exc:
             self._term("[host-wifi] could not start: %s" % exc, "warn")
-            return False
+            return str(exc)
+
+    @staticmethod
+    def _iface_phy(iface: str) -> str:
+        try:
+            with open("/sys/class/net/%s/phy80211/name" % iface) as f:
+                return f.read().strip()
+        except OSError:
+            return ""
 
     def stop_wardrive_serial(self) -> None:
         if self._host_wifi is not None:
@@ -1743,11 +2779,14 @@ class Backend:
     def is_wardrive_serial(self) -> bool:
         return self._wardrive_serial is not None
 
-    def _ingest_wardrive_row(self, line: str, is_bt: bool, persist: bool = True) -> None:
+    def _ingest_wardrive_row(self, line: str, is_bt: bool, persist: bool = True, stamp=None):
         """One streamed WiGLE 1.6 row from the node -> stamp GPS + persist + live log.
 
         persist=False (the WDGO_CLUSTER_SIM demo) drives the live UI only — no disk
-        write, no XP, no badge — so exploring the fleet screen never pollutes real loot."""
+        write, no XP, no badge — so exploring the fleet screen never pollutes real loot.
+        With `stamp` (multi-card monitor) returns written | same | failed | closed
+        (None for an ignored MAC / a bad row)."""
+        status = None
         try:
             parts = next(csv.reader([line.strip()]))
         except Exception:
@@ -1755,6 +2794,10 @@ class Backend:
         if len(parts) < 14:
             return
         mac, ssid, ch, rssi = parts[0].upper(), parts[1], parts[4], parts[6]
+        # one 'seen' entry per (MAC, Type): a BLE device and a Wi-Fi AP sharing a
+        # MAC are two finds (as they are two rows in wardriving.csv)
+        seen_key = (mac, (parts[13].strip().upper() if len(parts) > 13 and parts[13].strip()
+                          else ("BLE" if is_bt else "WIFI")))
         # Ignore-list: a whitelisted MAC must never be persisted or rewarded, on
         # ANY wardrive path (node serial, host card, fleet). Drop it before disk/XP.
         if persist:
@@ -1764,15 +2807,31 @@ class Backend:
                     return
             except Exception:
                 pass
-        if persist and self.loot:
+        if persist and stamp is not None:
+            # M3: a write that did not happen earns nothing (no XP, no 'seen')
+            if not self.loot:
+                return "failed"
+            try:
+                with self._loot_lock:
+                    if not stamp["guard"]():        # the run was stopped / replaced meanwhile
+                        return "closed"
+                    res = self.loot.append_wardrive_observed(line, stamp["pos"], stamp["seen"])
+            except Exception:
+                res = "failed"
+            if res not in ("written", "same"):
+                return "failed"                     # not on disk (a new AP earns nothing)
+            if res == "same" and seen_key not in self._wd_seen:
+                return "same"                       # another path stored a stronger sighting: no XP here
+            status = res
+        elif persist and self.loot:
             try:
                 with self._loot_lock:
                     self.loot.append_wardrive_wigle(line)   # stamps host GPS + time, dedups
             except Exception:
                 pass
-        if mac in self._wd_seen:
-            return                       # re-observation: persisted, keep the live log clean
-        self._wd_seen.add(mac)
+        if seen_key in self._wd_seen:
+            return status                # re-observation: persisted, keep the live log clean
+        self._wd_seen.add(seen_key)
         if is_bt:
             if not any(d[0] == mac for d in self.ble_devices):
                 self.ble_devices.append((mac, rssi, ssid[:24], ""))
@@ -1787,6 +2846,7 @@ class Backend:
             self._term("[WiFi] %-20s ch%-3s %sdBm"
                        % ((ssid or "<hidden>")[:20], ch, rssi), "raw")
         self.set_status("Wardrive: %d unique" % len(self._wd_seen))
+        return status
 
     # ------------------------------------------------------------------
     # Cluster-serial: the connected XIAO acts as the ESP-NOW core for a node
@@ -2636,6 +3696,10 @@ class Backend:
     def stop_attacks(self) -> None:
         """Unified hard STOP: ESP32 + host-side data sources + fleet. Safe to call
         repeatedly (map 'S', menu STOP ALL, exit all route here)."""
+        try:
+            self.monitor_stop()                 # multi-card monitor (restores in the background)
+        except Exception:
+            pass
         with self._attack_lock:
             worker = self._attack_worker
             if self._attack_cancel is not None:
@@ -3032,17 +4096,15 @@ class Backend:
         if dd is None:
             self._term("[DD] scapy/root required", "warn"); return
         def run():
+            claim = None
             try:
                 if getattr(dd, "running", False):
                     dd.stop(); self._term("[DD] stopped", "warn"); return
-                mons = dd.detect_monitor_ifaces()
-                iface = mons[0] if mons else ""
+                if self._radio_recovering:
+                    self._term("[DD] radio recovery still running - try again in a moment", "warn"); return
+                iface, claim, why = self._dragon_pick_iface(dd)
                 if not iface:
-                    mgd = dd.detect_managed_ifaces()
-                    if mgd and dd.enable_monitor(mgd[0][0]):
-                        iface = mgd[0][0]
-                if not iface:
-                    self._term("[DD] no monitor-capable WiFi iface", "warn"); return
+                    self._term("[DD] %s" % (why or "no monitor-capable WiFi iface"), "warn"); return
                 bssid = getattr(target, "bssid", "") if target else ""
                 if not bssid:
                     found = dd.scan_wpa3(iface, 8)
@@ -3052,9 +4114,67 @@ class Backend:
                     self._term("[DD] no WPA3 target (scan+select one)", "warn"); return
                 if dd.start(bssid, iface):
                     self._term(f"[DD] Dragon Drain -> {bssid} on {iface}", "ok")
+                    held, claim = claim, None
+                    self._thread(lambda: self._hold_until_stopped(dd, held), "dragon-claim")
             except Exception as exc:
                 self._term(f"[DD] {exc}", "warn")
+            finally:
+                if claim is not None:
+                    claim.release()
         self._thread(run, "dragon")
+
+    def _dragon_pick_iface(self, dd):
+        """(iface, claim, why) for Dragon Drain: an existing monitor interface on a
+        radio no other game function holds, never our multi-card monitor
+        interfaces, never a radio whose other interface carries traffic. The
+        claim holds the whole phy until the attack has really ended."""
+        from watchdogs import radio_lease
+        from watchdogs import monitor_supervisor as ms
+        if self._leases is None:
+            return "", None, "not available"
+        s = ms.Sys()
+        why = ""
+        for iface in dd.detect_monitor_ifaces():
+            phy = self._iface_phy(iface)
+            if not phy or iface.startswith(ms.VIF_PREFIX):
+                continue
+            try:
+                claim = radio_lease.claim(self._leases, "Dragon Drain", [phy])
+            except radio_lease.Busy as e:
+                why = "%s is in use by %s" % (iface, e.owner)
+                continue
+            except (OSError, ValueError) as e:
+                why = str(e)
+                continue
+            # the other interfaces of that radio must not carry the player's traffic
+            busy = ""
+            try:
+                for other in ms.phy_ifaces(s, phy):
+                    if other != iface:
+                        busy = ms.iface_in_use(s, other)
+                        if busy:
+                            break
+            except ms.ReadError as e:
+                busy = str(e)
+            if busy:
+                claim.release()
+                why = "%s not used: %s" % (iface, busy)
+                continue
+            return iface, claim, ""
+        # A card is no longer switched into monitor mode here (airmon-ng): that
+        # left cards changed with nothing to undo it. Put one into monitor first.
+        if not why:
+            why = "no free monitor interface - put a spare card into monitor mode first"
+        return "", None, why
+
+    def _hold_until_stopped(self, dd, claim) -> None:
+        """Keep Dragon Drain's card reserved until its flood thread has ended."""
+        th = getattr(dd, "_thread", None)    # keep OUR handle: stop() drops its own after join(3)
+        try:
+            while getattr(dd, "running", False) or (th is not None and th.is_alive()):
+                time.sleep(0.5)
+        finally:
+            claim.release()
 
     def _act_mitm(self):
         mm = self._mgr("mitm")

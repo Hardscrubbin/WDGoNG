@@ -109,10 +109,13 @@ class HostWifi:
     """Scan/wardrive on a host card. on_row(wigle_row_str, is_bt) is called per network;
     msg(text, level) logs to the game console. All receive-only for scan/wardrive."""
 
-    def __init__(self, iface: str, on_row=None, msg=None):
+    def __init__(self, iface: str, on_row=None, msg=None, on_exit=None, phy: str = ""):
         self.iface = iface
+        self._phy = phy                              # the radio the caller reserved
+        self._ifindex = 0
         self._on_row = on_row or (lambda row, bt: None)
         self._msg = msg or (lambda t, l="raw": None)
+        self._on_exit = on_exit or (lambda: None)   # called once the scan thread has ENDED
         self._stop = threading.Event()
         self._thread = None
         self._mode = ""
@@ -145,6 +148,7 @@ class HostWifi:
             r = subprocess.run(["iw", "dev", self.iface, "scan"], capture_output=True,
                                text=True, timeout=30)
         except subprocess.TimeoutExpired:
+            self._timed_out = True               # the kernel scan may still be running
             return 0
         except OSError as e:
             self._msg("[host-wifi] iw scan failed: %s" % e, "err")
@@ -155,26 +159,74 @@ class HostWifi:
         now = str(int(time.time()))
         n = 0
         for net in parse_iw_scan(r.stdout):
+            if self._stop.is_set():
+                break                                # stopped: no rows after the stop
             row = wigle_row(net, now)
             self._on_row(row.rstrip("\n"), False)
             n += 1
         return n
 
-    def _scan_loop(self):
-        if self._current_type() == "monitor":
-            self._set_mode("managed")                # scan needs managed mode
-        self._msg("[host-wifi] scanning on %s" % self.iface, "tx")
-        while not self._stop.is_set():
-            self._one_scan()
-            self._stop.wait(4.0)                     # iw scan itself takes a few seconds
+    def _same_card(self) -> bool:
+        """The interface is still the one we started on (same phy + ifindex): a
+        re-plugged card can come back under the same name on another radio."""
+        try:
+            idx = int(open("/sys/class/net/%s/ifindex" % self.iface).read())
+            phy = open("/sys/class/net/%s/phy80211/name" % self.iface).read().strip()
+        except (OSError, ValueError):
+            return False
+        if self._phy and phy != self._phy:
+            return False
+        return not self._ifindex or idx == self._ifindex
 
-    def start_scan(self):
+    def _scan_loop(self):
+        self._timed_out = False
+        try:
+            self._msg("[host-wifi] scanning on %s" % self.iface, "tx")
+            while not self._stop.is_set():
+                if not self._same_card():
+                    self._msg("[host-wifi] %s changed (re-plugged?) - scan stopped" % self.iface, "warn")
+                    break
+                if self._current_type() not in ("managed", "station"):
+                    # someone else changed the card (never flip it back ourselves)
+                    self._msg("[host-wifi] %s left managed mode - scan stopped" % self.iface, "warn")
+                    break
+                self._one_scan()
+                self._stop.wait(4.0)                 # iw scan itself takes a few seconds
+            if self._timed_out and self._same_card():
+                # a killed `iw scan` does not end the kernel scan: abort it and give
+                # it a moment before the card counts as free again
+                try:
+                    subprocess.run(["iw", "dev", self.iface, "scan", "abort"],
+                                   capture_output=True, timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                time.sleep(1.0)
+        finally:
+            self._mode = ""
+            try:
+                self._on_exit()
+            except Exception:
+                pass
+
+    def start_scan(self) -> bool:
+        """Start scanning; False (and nothing started) when the card is not a
+        plain managed interface - a monitor or AP belongs to something else."""
         if self._thread and self._thread.is_alive():
-            return
+            return True
+        if self._current_type() not in ("managed", "station"):
+            self._msg("[host-wifi] %s is not in managed mode - not scanning" % self.iface, "warn")
+            return False
+        try:
+            self._ifindex = int(open("/sys/class/net/%s/ifindex" % self.iface).read())
+        except (OSError, ValueError):
+            self._ifindex = 0
+        if not self._same_card():
+            return False
         self._stop.clear()
         self._mode = "scan"
         self._thread = threading.Thread(target=self._scan_loop, daemon=True)
         self._thread.start()
+        return True
 
     # ---- handshake capture (monitor) ----------------------------------
     def start_handshake(self, loot_dir: str):
@@ -225,6 +277,8 @@ class HostWifi:
 
     # ---- lifecycle ----------------------------------------------------
     def stop(self):
+        """Signal the end; never waits for the scan thread (it may sit in a 30 s
+        `iw scan`). on_exit fires when the thread has really finished."""
         self._stop.set()
         proc = getattr(self, "_proc", None)
         if proc:
@@ -240,7 +294,8 @@ class HostWifi:
         if self._monitor:
             self._set_mode("managed")                # leave the card usable for normal Wi-Fi
             self._monitor = False
-        self._mode = ""
+        if not (self._thread and self._thread.is_alive()):
+            self._mode = ""
 
     @property
     def active(self) -> bool:

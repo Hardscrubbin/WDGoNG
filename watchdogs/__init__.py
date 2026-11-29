@@ -1,3 +1,3 @@
 """ESP32 Watch Dogs — pyxel game frontend for ESP32 security device."""
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
