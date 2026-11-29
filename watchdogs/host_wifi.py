@@ -28,8 +28,10 @@ _SYS_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "LANG": "C"}
 
 
 def _sys_tool(name: str) -> str:
+    """Absolute path of a system tool; a missing one gives a path that fails to run
+    (OSError) - never a bare name that $PATH would resolve."""
     return next((d + "/" + name for d in ("/usr/sbin", "/usr/bin", "/sbin", "/bin")
-                 if os.access(d + "/" + name, os.X_OK)), name)
+                 if os.access(d + "/" + name, os.X_OK)), "/usr/sbin/" + name)
 
 
 def have(tool: str) -> bool:
@@ -146,7 +148,7 @@ class HostWifi:
         out = ""
         try:
             out = subprocess.run([_sys_tool("iw"), "dev", self.iface, "info"], capture_output=True,
-                                 text=True, timeout=5).stdout
+                                 text=True, timeout=5, env=_SYS_ENV).stdout
         except (OSError, subprocess.SubprocessError):
             pass
         m = re.search(r"type (\w+)", out)
@@ -156,7 +158,7 @@ class HostWifi:
     def _one_scan(self) -> int:
         try:
             r = subprocess.run([_sys_tool("iw"), "dev", self.iface, "scan"], capture_output=True,
-                               text=True, timeout=30)
+                               text=True, timeout=30, env=_SYS_ENV)
         except subprocess.TimeoutExpired:
             self._timed_out = True               # the kernel scan may still be running
             return 0

@@ -525,16 +525,31 @@ def _daemon_on(s: Sys, iface: str) -> str:
         for i, a in enumerate(argv):
             if a == "-i" + iface or (a == "-i" and i + 1 < len(argv) and argv[i + 1] == iface):
                 return prog
-            if prog == "hostapd" and a.endswith(".conf"):
-                # only a ROOT hostapd's config, only a small regular file (a user
-                # process can name any path in its argv) - and when it cannot be
-                # decided, the card counts as possibly in use (fail closed)
-                conf = s.read_conf(a) if s.proc_uid(pid) == 0 else None
-                if conf is None:
-                    return "%s (config %s not readable)" % (prog, os.path.basename(a))
-                if re.search(r"^\s*(interface|bridge)\s*=\s*%s\s*$" % re.escape(iface), conf, re.M):
-                    return prog
+        if prog != "hostapd":
+            continue
+        # hostapd's configuration files are its positional arguments (any name). Only
+        # a ROOT hostapd's config is read, only as a small regular file at an
+        # absolute path; whatever cannot be decided counts as "in use" (fail closed)
+        skip = False
+        for a in argv[1:]:
+            if skip:
+                skip = False
+                continue
+            if a in _HOSTAPD_VALUE_OPTS:
+                skip = True
+                continue
+            if a.startswith("-"):
+                continue
+            conf = (s.read_conf(a) if os.path.isabs(a) and s.proc_uid(pid) == 0 else None)
+            if conf is None:
+                return "%s (config %s not readable)" % (prog, os.path.basename(a))
+            if re.search(r"^\s*(interface|bridge)\s*=\s*%s\s*$" % re.escape(iface), conf, re.M):
+                return prog
     return ""
+
+
+# hostapd options that take a value (the value is not a config file)
+_HOSTAPD_VALUE_OPTS = {"-P", "-f", "-e", "-g", "-G", "-i", "-b", "-r", "-z", "-S"}
 
 
 def _rfkill_blocked(s: Sys, phy: str) -> bool:
@@ -1534,9 +1549,9 @@ def reap_orphans(s: Sys = None, run_dir: str = RUN_DIR, grace_s: float = 30.0) -
             start, gstart = str(d.get("sup_start") or ""), str(d.get("game_start") or "")
             if pid <= 1 or gpid <= 1 or not start or not gstart:
                 continue                     # incomplete identity: leave it, signal nothing
-            alive = pid != os.getpid() and proc_start(s, pid) == start
-            game_alive = proc_start(s, gpid) == gstart
-            if alive and not game_alive:
+            alive = pid != os.getpid() and _proc_is(s, pid, start) == "same"
+            game_gone = _proc_is(s, gpid, gstart) == "gone"     # "unknown" never counts as gone
+            if alive and game_gone:
                 wedged.append((phy, pid, start))
         if not wedged:
             return notes
@@ -1546,6 +1561,17 @@ def reap_orphans(s: Sys = None, run_dir: str = RUN_DIR, grace_s: float = 30.0) -
                     notes.append("%s: ended a hung radio supervisor (pid %d)" % (phy, pid))
             return notes
         time.sleep(1.0)
+
+
+def _proc_is(s: Sys, pid: int, start: str) -> str:
+    """'same' (that very process runs), 'gone' (no such pid, or the pid is another
+    process now) or 'unknown' (it could not be read - never taken as gone)."""
+    if not s.exists("/proc/%d" % pid):
+        return "gone"
+    now = proc_start(s, pid)
+    if not now:
+        return "unknown"
+    return "same" if now == start else "gone"
 
 
 def _kill_exact(s: Sys, pid: int, start: str) -> bool:
