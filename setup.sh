@@ -257,6 +257,17 @@ PYLABWC
     fi
 fi
 
+# --- 3d. Extras hub account — the hub downloads extras as an unprivileged system
+# account (never root). Idempotent, non-fatal; the game's hub screen offers the
+# same with [A] for installs updated with git pull.
+if [ "$(id -u)" -eq 0 ] && ! getent passwd wdgo-hub >/dev/null 2>&1; then
+    if useradd --system --no-create-home --shell /usr/sbin/nologin wdgo-hub >/dev/null 2>&1; then
+        ok "system account 'wdgo-hub' created (Extras hub downloads, no login)"
+    else
+        warn "Could not create the 'wdgo-hub' account - the Extras hub will ask for it."
+    fi
+fi
+
 # --- 4. Virtual environment ---
 echo "[4/8] Setting up virtual environment..."
 if [ ! -d ".venv" ]; then

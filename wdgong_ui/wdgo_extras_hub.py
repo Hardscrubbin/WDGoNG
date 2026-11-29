@@ -198,6 +198,35 @@ def _fetch_account():
     return a
 
 
+def create_hub_account():
+    """(ok, message): create the unprivileged system account the hub fetches as
+    (no login shell, no home). Only as root, only the fixed name, only with the
+    system useradd."""
+    if not _is_root():
+        return False, "only possible when the game runs as root"
+    if _account(HUB_USER) is not None:
+        return True, "the account '%s' already exists" % HUB_USER
+    exe = next((p for p in ("/usr/sbin/useradd", "/sbin/useradd") if os.access(p, os.X_OK)), "")
+    if not exe:
+        return False, "useradd not found - create the account '%s' by hand" % HUB_USER
+    try:
+        r = subprocess.run([exe, "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", HUB_USER],
+                           capture_output=True, text=True, timeout=20,
+                           env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, "useradd failed: %s" % e
+    if r.returncode != 0 or _account(HUB_USER) is None:
+        return False, "useradd failed: %s" % (r.stderr or r.stdout).strip()[:80]
+    return True, "account '%s' created" % HUB_USER
+
+
+def _job_create_account():
+    ok, msg = create_hub_account()
+    _say(msg, "ok" if ok else "err")
+    if ok:
+        _job_refresh()
+
+
 def _verify_account():
     """None when not root, else an unprivileged account other than the hub's."""
     if not _is_root():
@@ -885,6 +914,7 @@ class HubScreen:
         self._searching = False         # the search box has the keyboard
         self._cat_filter = None         # show one category only
         self._confirm = None            # (id, sha) armed by a first [I] on a local copy
+        self._acct_armed = False        # [A] pressed once: the next [A] creates the hub account
 
     # The job queue, the catalogue, statuses and previews live in _HUB (module level),
     # so closing and reopening this screen never starts a second job and a result
@@ -1138,6 +1168,14 @@ class HubScreen:
                         self._sel = max(0, self._sel - per_page)
                 if b.key_pressed("r"):
                     self._refresh()
+                if b.key_pressed("a") and "needs the system account" in (self._msg or ""):
+                    if not self._acct_armed:      # ask first: this adds a system account
+                        self._acct_armed = True
+                        self._say("the hub needs the system account '%s' - press [A] again to create it "
+                                  "(no login, no home folder)" % HUB_USER, "warn")
+                    else:
+                        self._acct_armed = False
+                        self._bg("creating the hub account", _job_create_account)
             self._sel = max(0, min(self._sel, len(rows) - 1))
             cur = self._detail if self._detail is not None else (rows[self._sel] if rows else None)
             if cur is not None:
@@ -1234,6 +1272,8 @@ class HubScreen:
             keys = "type to search   [ENTER] done   [BACKSPACE] delete / leave search"
         else:
             keys = "[UP/DOWN] select  [ENTER] details  [I] install  [X] remove  [/] search  [TAB] category  [R] refresh"
+            if "needs the system account" in (self._msg or ""):
+                keys = "[A] create the hub account  [R] refresh  [ESC] back"
         b.draw_text(keys, 0, h - 26, 14, "teal", False)
         if self._detail is not None:
             if self._detail["id"] not in self._cat:
