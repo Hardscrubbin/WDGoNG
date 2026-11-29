@@ -546,6 +546,8 @@ def _daemon_on(s: Sys, iface: str) -> str:
             if nxt is not None:                  # the value of the previous option
                 if nxt == "-b":
                     confs.append(a.split(":", 1)[1] if ":" in a else "")   # -b phy:config
+                elif nxt == "-i" and iface in a.split(","):
+                    return prog                  # -i wlan0,wlan1 overrides the config's interfaces
                 nxt = None
                 continue
             if a.startswith("-") and len(a) >= 2 and not a.startswith("--"):
@@ -558,6 +560,8 @@ def _daemon_on(s: Sys, iface: str) -> str:
                         if rest:
                             if opt == "-b":
                                 confs.append(rest.split(":", 1)[1] if ":" in rest else "")
+                            elif opt == "-i" and iface in rest.split(","):
+                                return prog
                         else:
                             nxt = opt
                         break
