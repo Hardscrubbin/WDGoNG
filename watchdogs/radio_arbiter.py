@@ -5,6 +5,7 @@ Persisted to ~/.wdgo/radio.json. With only one radio present everything resolves
 it, so a single-ESP32 machine behaves exactly as before - the matrix only matters
 when both are connected.
 """
+import errno
 import json
 import os
 import threading
@@ -131,13 +132,23 @@ class RadioArbiter:
                 mem = {c: self.matrix[c] for c in CAPS}
                 hc = dict(self.host_card) if self.host_card else None
             p = _path()
+            dfd = -1
             try:
                 os.makedirs(os.path.dirname(p), exist_ok=True)
-                lfd = os.open(p + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                # the .wdgo directory itself, never through a symlink; everything below
+                # happens relative to it (dir_fd), so a swapped link cannot redirect it
+                dfd = os.open(os.path.dirname(p), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                dst = os.fstat(dfd)
+                parent_uid = os.stat(os.path.dirname(os.path.dirname(p))).st_uid
+                if dst.st_uid not in (parent_uid, os.geteuid()) or dst.st_mode & 0o022:
+                    raise OSError(errno.EPERM, "settings directory not trusted")
+                name = os.path.basename(p)
+                lfd = os.open(name + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
                 try:
                     fcntl.flock(lfd, fcntl.LOCK_EX)
                     try:
-                        with open(p, encoding="utf-8") as f:
+                        rfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                        with os.fdopen(rfd, encoding="utf-8") as f:
                             disk = json.load(f)
                         if not isinstance(disk, dict):
                             disk = {}
@@ -155,32 +166,32 @@ class RadioArbiter:
                             disk["host_card"] = hc
                         else:
                             disk.pop("host_card", None)
-                    import tempfile          # a NEW private file (O_EXCL, 0600): never a link
-                    tfd, tmp = tempfile.mkstemp(prefix=".radio.", suffix=".tmp", dir=os.path.dirname(p))
+                    tmp = ".radio.%d.%s.tmp" % (os.getpid(), os.urandom(4).hex())
+                    tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                                  dir_fd=dfd)        # a NEW private file, never a link
                     try:
                         with os.fdopen(tfd, "w", encoding="utf-8") as f:
                             json.dump(disk, f)
                             f.flush()
                             os.fsync(f.fileno())
-                        os.replace(tmp, p)
+                        os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
                     except BaseException:
                         try:
-                            os.unlink(tmp)
+                            os.unlink(tmp, dir_fd=dfd)
                         except OSError:
                             pass
                         raise
                     try:                         # the rename itself survives a power cut
-                        dfd = os.open(os.path.dirname(p), os.O_RDONLY)
-                        try:
-                            os.fsync(dfd)
-                        finally:
-                            os.close(dfd)
+                        os.fsync(dfd)
                     except OSError:
                         pass
                 finally:
                     os.close(lfd)            # releases the flock
             except OSError:
                 return False
+            finally:
+                if dfd >= 0:
+                    os.close(dfd)
             with self._state_lock:
                 # a field is clean only if it was not changed again since our snapshot
                 self._dirty -= {f for f in dirty if self._fver.get(f, 0) == fver[f]}

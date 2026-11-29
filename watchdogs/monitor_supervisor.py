@@ -525,10 +525,13 @@ def _daemon_on(s: Sys, iface: str) -> str:
         for i, a in enumerate(argv):
             if a == "-i" + iface or (a == "-i" and i + 1 < len(argv) and argv[i + 1] == iface):
                 return prog
-            if prog == "hostapd" and a.endswith(".conf") and s.proc_uid(pid) == 0:
-                # only a ROOT hostapd's config, and only a small regular file (a
-                # user process can name any path in its own argv)
-                conf = s.read_conf(a) or ""
+            if prog == "hostapd" and a.endswith(".conf"):
+                # only a ROOT hostapd's config, only a small regular file (a user
+                # process can name any path in its argv) - and when it cannot be
+                # decided, the card counts as possibly in use (fail closed)
+                conf = s.read_conf(a) if s.proc_uid(pid) == 0 else None
+                if conf is None:
+                    return "%s (config %s not readable)" % (prog, os.path.basename(a))
                 if re.search(r"^\s*(interface|bridge)\s*=\s*%s\s*$" % re.escape(iface), conf, re.M):
                     return prog
     return ""
@@ -668,6 +671,7 @@ def ensure_run_dir(run_dir: str = RUN_DIR) -> None:
     or can be written by others."""
     parent = os.path.dirname(run_dir.rstrip("/"))
     os.makedirs(parent, mode=0o755, exist_ok=True)
+    _check_parent(parent)                    # before anything is created inside it
     try:
         os.mkdir(run_dir, 0o700)
     except FileExistsError:
@@ -683,7 +687,19 @@ def check_run_dir(run_dir: str = RUN_DIR) -> None:
     us and closed to group / others, inside a parent that is a real directory
     owned by us or root and not writable by others (sticky root dirs allowed)."""
     me = _REAL_EUID()
-    parent = os.path.dirname(run_dir.rstrip("/")) or "/"
+    _check_parent(os.path.dirname(run_dir.rstrip("/")) or "/")
+    st = os.lstat(run_dir)
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(errno.ENOTDIR, "%s is not a plain directory" % run_dir)
+    if st.st_uid != me:
+        raise OSError(errno.EPERM, "%s belongs to another user" % run_dir)
+    if st.st_mode & 0o077:                   # was ever open to others: its content is not ours
+        raise OSError(errno.EPERM, "%s is open to other users (mode %o) - remove it"
+                      % (run_dir, stat.S_IMODE(st.st_mode)))
+
+
+def _check_parent(parent: str) -> None:
+    me = _REAL_EUID()
     pst = os.lstat(parent)
     if not stat.S_ISDIR(pst.st_mode):
         raise OSError(errno.ENOTDIR, "%s is not a plain directory" % parent)
@@ -691,13 +707,6 @@ def check_run_dir(run_dir: str = RUN_DIR) -> None:
         raise OSError(errno.EPERM, "%s belongs to another user" % parent)
     if pst.st_mode & 0o022 and not (pst.st_mode & stat.S_ISVTX and pst.st_uid == 0):
         raise OSError(errno.EPERM, "%s can be written by others" % parent)
-    st = os.lstat(run_dir)
-    if not stat.S_ISDIR(st.st_mode):
-        raise OSError(errno.ENOTDIR, "%s is not a plain directory" % run_dir)
-    if st.st_uid != me:
-        raise OSError(errno.EPERM, "%s belongs to another user" % run_dir)
-    if st.st_mode & 0o077:
-        os.chmod(run_dir, 0o700)             # ours and a real directory (checked above)
 
 
 def _safe_phy(phy: str) -> str:
@@ -1515,15 +1524,18 @@ def reap_orphans(s: Sys = None, run_dir: str = RUN_DIR, grace_s: float = 30.0) -
                     d = json.load(f)
             except (OSError, ValueError):
                 continue
-            if not isinstance(d, dict) or d.get("boot_id") != boot_id(s):
+            bid = boot_id(s)
+            if not isinstance(d, dict) or not bid or d.get("boot_id") != bid:
                 continue                     # not this boot / not a journal: never signal from it
             try:
                 pid, gpid = int(d.get("sup_pid") or 0), int(d.get("game_pid") or 0)
             except (TypeError, ValueError):
                 continue
-            start = str(d.get("sup_start") or "")
-            alive = pid > 1 and pid != os.getpid() and start and proc_start(s, pid) == start
-            game_alive = gpid > 1 and d.get("game_start") and proc_start(s, gpid) == d.get("game_start")
+            start, gstart = str(d.get("sup_start") or ""), str(d.get("game_start") or "")
+            if pid <= 1 or gpid <= 1 or not start or not gstart:
+                continue                     # incomplete identity: leave it, signal nothing
+            alive = pid != os.getpid() and proc_start(s, pid) == start
+            game_alive = proc_start(s, gpid) == gstart
             if alive and not game_alive:
                 wedged.append((phy, pid, start))
         if not wedged:
@@ -1557,13 +1569,7 @@ def _kill_exact(s: Sys, pid: int, start: str) -> bool:
             return False
         finally:
             os.close(fd)
-    if proc_start(s, pid) != start:
-        return False
-    try:
-        os.kill(pid, signal.SIGKILL)
-        return True
-    except OSError:
-        return False
+    return False                             # no pidfd: never risk signalling a reused pid
 
 
 def pending_journals(run_dir: str = RUN_DIR) -> list:

@@ -22,6 +22,16 @@ from watchdogs import wigle
 _BSS_RE = re.compile(r"^BSS ([0-9a-fA-F:]{17})")
 
 
+# ip / iw are resolved from the system directories only (the game may run as root:
+# a user-writable directory early in $PATH must never supply them)
+_SYS_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "LANG": "C"}
+
+
+def _sys_tool(name: str) -> str:
+    return next((d + "/" + name for d in ("/usr/sbin", "/usr/bin", "/sbin", "/bin")
+                 if os.access(d + "/" + name, os.X_OK)), name)
+
+
 def have(tool: str) -> bool:
     return shutil.which(tool) is not None
 
@@ -124,9 +134,9 @@ class HostWifi:
     # ---- interface mode -----------------------------------------------
     def _set_mode(self, mode: str) -> bool:
         try:
-            subprocess.run(["ip", "link", "set", self.iface, "down"], check=True, timeout=5)
-            subprocess.run(["iw", "dev", self.iface, "set", "type", mode], check=True, timeout=5)
-            subprocess.run(["ip", "link", "set", self.iface, "up"], check=True, timeout=5)
+            subprocess.run([_sys_tool("ip"), "link", "set", self.iface, "down"], check=True, env=_SYS_ENV, timeout=5)
+            subprocess.run([_sys_tool("iw"), "dev", self.iface, "set", "type", mode], check=True, env=_SYS_ENV, timeout=5)
+            subprocess.run([_sys_tool("ip"), "link", "set", self.iface, "up"], check=True, env=_SYS_ENV, timeout=5)
             return True
         except (OSError, subprocess.SubprocessError) as e:
             self._msg("[host-wifi] %s -> %s failed: %s" % (self.iface, mode, e), "err")
@@ -135,7 +145,7 @@ class HostWifi:
     def _current_type(self) -> str:
         out = ""
         try:
-            out = subprocess.run(["iw", "dev", self.iface, "info"], capture_output=True,
+            out = subprocess.run([_sys_tool("iw"), "dev", self.iface, "info"], capture_output=True,
                                  text=True, timeout=5).stdout
         except (OSError, subprocess.SubprocessError):
             pass
@@ -145,7 +155,7 @@ class HostWifi:
     # ---- scan / wardrive ----------------------------------------------
     def _one_scan(self) -> int:
         try:
-            r = subprocess.run(["iw", "dev", self.iface, "scan"], capture_output=True,
+            r = subprocess.run([_sys_tool("iw"), "dev", self.iface, "scan"], capture_output=True,
                                text=True, timeout=30)
         except subprocess.TimeoutExpired:
             self._timed_out = True               # the kernel scan may still be running
@@ -266,7 +276,7 @@ class HostWifi:
         self._monitor = True
         if channel:
             try:
-                subprocess.run(["iw", "dev", self.iface, "set", "channel", str(channel)], timeout=5)
+                subprocess.run([_sys_tool("iw"), "dev", self.iface, "set", "channel", str(channel)], env=_SYS_ENV, timeout=5)
             except (OSError, subprocess.SubprocessError):
                 pass
         try:
