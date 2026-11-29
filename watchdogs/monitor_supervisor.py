@@ -548,16 +548,23 @@ def _daemon_on(s: Sys, iface: str) -> str:
                     confs.append(a.split(":", 1)[1] if ":" in a else "")   # -b phy:config
                 nxt = None
                 continue
-            if a.startswith("-") and len(a) >= 2:
-                opt = a[:2]
-                if opt in _HOSTAPD_VALUE_OPTS:
-                    if len(a) > 2:               # value attached (-bphy0:/x.conf, -P/run/x)
-                        if opt == "-b":
-                            confs.append(a[2:].split(":", 1)[1] if ":" in a else "")
-                    else:
-                        nxt = opt
+            if a.startswith("-") and len(a) >= 2 and not a.startswith("--"):
+                # getopt style: flags may be grouped (-Bd), a value option takes the
+                # rest of this argument (-bphy0:/x.conf) or the next one (-b phy0:/x)
+                for k, ch in enumerate(a[1:], 1):
+                    opt = "-" + ch
+                    if opt in _HOSTAPD_VALUE_OPTS:
+                        rest = a[k + 1:]
+                        if rest:
+                            if opt == "-b":
+                                confs.append(rest.split(":", 1)[1] if ":" in rest else "")
+                        else:
+                            nxt = opt
+                        break
                 continue
             confs.append(a)                      # a positional = a configuration file
+        if nxt == "-b":
+            confs.append("")                     # -b without its value: undecidable -> in use
         for a in confs:
             conf = (s.read_conf(a) if a and os.path.isabs(a) and s.proc_uid(pid) == 0 else None)
             if conf is None:
