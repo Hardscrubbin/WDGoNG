@@ -191,6 +191,13 @@ def _fetch_account():
         return None
     name = os.environ.get("WDGO_HUB_USER") or HUB_USER
     a = _account(name)
+    if a is None and name == HUB_USER:
+        # first use on an install updated with git pull (setup.sh never ran): create
+        # the unprivileged account by itself - no password, no login, no home
+        ok, msg = create_hub_account()
+        a = _account(name)                # also when another game instance made it meanwhile
+        if ok and a is not None:
+            _say("created the system account '%s' for hub downloads (no login)" % HUB_USER, "ok")
     if a is None or a[1] in _forbidden_uids():
         raise HubError("the hub needs the system account '%s' - create it once with: "
                        "useradd --system --no-create-home --shell /usr/sbin/nologin %s"
