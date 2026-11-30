@@ -12,6 +12,17 @@ minor versions.
 
 ---
 
+## [0.12.2] — 2026-11-30
+
+Layout fixes for the larger text sizes, from a player's screenshots.
+
+### Fixed
+
+- TAB menu: a long item description no longer runs off the top of the screen. It stays inside its box and scrolls by itself (pause, then line by line), or manually with **[** / **]** or **PageUp / PageDown**; the box shows which lines are visible.
+- Multi-Card Monitor: card rows no longer overlap. Columns follow the chosen text size, and the PIN / PREFERRED / ACTIVE / driver labels moved to the second line of each card; the plan summary and header stay inside the screen.
+- Confirmation dialogs (restore, delete, missing dependency, Multi-Card start / switch / forget preferred / driver) keep their lines apart at every text size.
+- A few on-screen texts showed an empty box instead of a dash.
+
 ## [0.12.1] — 2026-11-29
 
 Bigger text everywhere, and the Extras hub works without any manual step.

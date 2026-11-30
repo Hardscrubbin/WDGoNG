@@ -239,7 +239,7 @@ MENU_DESC = {
     "USB": "Toggle the USB port power (AIO GPIO).",
     "Whitelist": "Edit the ignored-MAC whitelist.",
     "Radio (WiFi card)": "Pick ESP32 or a host AC1200 card per WiFi function (both connected).",
-    "Multi-Card Monitor": "TEST MODE (experimental): pick USB Wi-Fi cards, [S] then [Y] to confirm, and they go to monitor mode and hop channels. Nothing captured/sent; your internet card is untouched. The test keeps running after [ESC] (HUD shows MON:TEST); [S] on the map or SYSTEM > STOP ALL also stops it and restores the cards. [W] also saves access-point observations (from their beacons/probe responses) as wardrive rows (GPS-tagged); no raw frames are kept, nothing is transmitted, no client data. [P] pins a card to 2.4 or 5 GHz (cards pinned to the same band share it in blocks). [X] forgets the preferred host card; the preferred card is pre-picked and marked PREFERRED. [SPACE]/[P] edit the picked set even while a test runs, then [ENTER] switches the running cards without ending the wardrive.",
+    "Multi-Card Monitor": "TEST MODE (experimental): pick USB Wi-Fi cards, [S] then [Y] to confirm; they enter monitor mode and hop channels. Nothing is captured or sent and your internet card is untouched. The test keeps running after [ESC] (HUD shows MON:TEST); [S] on the map or SYSTEM > STOP ALL stops it and restores the cards. [W] saves AP observations (from beacons/probes) as GPS-tagged wardrive rows - no raw frames, no client data, nothing transmitted. [P] pins a card to 2.4 or 5 GHz. [X] forgets the preferred host card (pre-picked, marked PREFERRED). [SPACE]/[P] edit the picked set while a test runs, then [ENTER] switches cards without ending the wardrive.",
     "Upload WPA-SEC": "Upload handshakes to WPA-sec (cloud cracking).",
     "Download WPA-SEC": "Download cracked passwords from WPA-sec.",
     "Upload WiGLE": "Upload wardriving CSV to wigle.net (needs WDG_WIGLE_NAME + WDG_WIGLE_TOKEN).",
@@ -1240,6 +1240,9 @@ def main():
     fs_dbg_t = 0.0
     tip_last = (-2, -2)         # (tab, sel) the dwell timer is tracking
     tip_since = 0.0             # when the current item was first hovered
+    tip_key = None             # which MENU_DESC the tooltip scroll is tracking
+    tip_scroll = 0             # first wrapped line shown in a too-tall tooltip
+    tip_auto_t = 0.0           # timer for the slow auto-scroll of a too-tall tooltip
     emerg_was = False           # edge-detect emergency detections for the siren sound
     keyhunt_next_beep = 0.0     # fox-hunt pip scheduler (rate rises as you get hotter)
     hunt_full = False           # 433 Hunter / Capture panel: expanded full-screen view ([H])
@@ -3257,26 +3260,62 @@ def main():
                 thm_h = max(16, int(trk_h * max_vis / len(items)))
                 thm_y = trk_y + int((trk_h - thm_h) * first / max(1, len(items) - max_vis))
                 draw_rectangle(trk_x, thm_y, 3, thm_h, tcol)
-            # dwell tooltip bubble (right of the panel, over the map, pointing left)
+            # dwell tooltip bubble (right of the panel, over the map, pointing left).
+            # The box is clamped to the space between the header and the terminal; a
+            # description taller than that scrolls (slow auto-scroll + [ / ] or PgUp/Dn).
             if show_tip and 0 <= sel < len(items):
                 desc = MENU_DESC.get(items[sel][1], "")
                 if desc:
                     tfs = 19; maxw = 360; pad = 12
                     lines = wrap_px(mono, desc, tfs, maxw)
                     _lh = line_h(tfs)
-                    bwid = int(min(maxw, max(tw(mono, ln, tfs) for ln in lines)) + pad * 2)
-                    bhei = _lh * len(lines) + pad * 2 - 6
+                    _slot = (by1 - 8) - (by0 + 8)            # vertical room between header + terminal
+                    _fit = max(1, (_slot - (pad * 2 - 6)) // _lh)   # lines that fit with no footer
+                    _overflow = len(lines) > _fit
+                    # restart at the top whenever the selected item changes
+                    _tk = items[sel][1]
+                    if _tk != tip_key:
+                        tip_key = _tk; tip_scroll = 0; tip_auto_t = t
+                    if _overflow:
+                        _vis = max(1, _fit - 1)              # reserve one line for the footer hint
+                        _maxs = max(0, len(lines) - _vis)
+                        _moved = False
+                        if is_key_pressed(KEY_RIGHT_BRACKET) or is_key_pressed(KEY_PAGE_DOWN):
+                            tip_scroll = min(_maxs, tip_scroll + 1); _moved = True
+                        if is_key_pressed(KEY_LEFT_BRACKET) or is_key_pressed(KEY_PAGE_UP):
+                            tip_scroll = max(0, tip_scroll - 1); _moved = True
+                        tip_scroll = max(0, min(tip_scroll, _maxs))
+                        if _moved:
+                            tip_auto_t = t                  # manual input restarts the dwell
+                        else:                               # slow auto-scroll with pauses
+                            _dw = 2.0 if tip_scroll == 0 else (2.5 if tip_scroll >= _maxs else 1.2)
+                            if t - tip_auto_t >= _dw:
+                                tip_auto_t = t
+                                tip_scroll = 0 if tip_scroll >= _maxs else tip_scroll + 1
+                        _show = lines[tip_scroll:tip_scroll + _vis]
+                        _foot = "[ / ] PgUp/Dn  %d-%d/%d" % (
+                            tip_scroll + 1, min(len(lines), tip_scroll + _vis), len(lines))
+                        _wsrc = _show + [_foot]
+                        _nrows = _vis + 1
+                    else:
+                        tip_scroll = 0
+                        _show = lines; _foot = None; _wsrc = lines; _nrows = len(lines)
+                    bwid = int(min(maxw, max(tw(mono, ln, tfs) for ln in _wsrc)) + pad * 2)
+                    bhei = _lh * _nrows + pad * 2 - 6
                     rowy_sel = iy + (sel - first) * rowh
                     bxx = mw + 18
                     byy = int(min(max(rowy_sel - 8, by0 + 8), by1 - bhei - 8))
+                    byy = max(by0 + 8, byy)                 # never push the top above the header
                     ay = int(min(byy + bhei - 10, max(byy + 10, rowy_sel + rowh // 2)))
                     draw_triangle(Vector2(bxx - 11, ay), Vector2(bxx, ay + 8),
                                   Vector2(bxx, ay - 8), C(12, 18, 27, 248))
                     draw_rectangle(bxx, byy, bwid, bhei, C(12, 18, 27, 248))
                     draw_rectangle_lines_ex(Rectangle(bxx, byy, bwid, bhei), 1, tcol)
                     draw_rectangle(bxx, byy, 3, bhei, tcol)
-                    for li, ln in enumerate(lines):
+                    for li, ln in enumerate(_show):
                         text(mono, ln, bxx + pad, byy + pad + li * _lh, tfs, ICE)
+                    if _foot is not None:
+                        text(mono, _foot, bxx + pad, byy + pad + _vis * _lh, tfs, C(90, 150, 180, 255))
             # own clip if present, else fall back to the SYSTEM gorilla (not the human
             # char) so EXTRAS/CRISIS keep a gorilla until their own clips are added
             frames = (gchar_by_name.get(TABS[tab][0].lower())
@@ -4354,10 +4393,11 @@ def main():
             for gx in range(0, W, 64): draw_line(gx, 46, gx, H, C(53, 230, 255, 7))
             draw_rectangle(0, 0, W, 46, C(9, 13, 20, 255)); draw_line(0, 46, W, 46, MAGENTA)
             gtext(dispB, "MULTI-CARD MONITOR", 24, 10, 24, HI, 1)
-            text(mono, ("// multi-card Wi-Fi monitor + channel hop + AP observations to wardrive"
-                        if bk.monitor_rx_wanted() else
-                        "// multi-card Wi-Fi monitor + channel hop (no capture)"),
-                 24 + tw(dispB, "MULTI-CARD MONITOR", 24, 1) + 16, 18, 16, DIM)
+            _subx = 24 + tw(dispB, "MULTI-CARD MONITOR", 24, 1) + 16
+            _sub = ("// multi-card Wi-Fi monitor + channel hop + AP observations to wardrive"
+                    if bk.monitor_rx_wanted() else
+                    "// multi-card Wi-Fi monitor + channel hop (no capture)")
+            text(mono, clip_px(mono, _sub, 16, W - 20 - _subx), _subx, 18, 16, DIM)
             # state-dependent banner: live phases first, then the last result, else test-mode
             _mon_st = bk.monitor_status()
             _mstate = _mon_st.get("state", "idle")
@@ -4462,11 +4502,57 @@ def main():
                      40, 214, 18, DIM)
                 text(mono, "then press [R] to re-detect", 40, 240, 18, DIM)
             else:
+                # --- columns sized from the REAL scaled fonts so nothing overlaps at
+                # any text size. Each column is as wide as its header or its widest
+                # real value, whichever is larger; MODEL takes the slack and is clipped.
+                # If the row cannot fit W the least important right columns are dropped
+                # (CYCLE first, then CHANS, then LINK) instead of drawing off-screen.
+                _hy = 150; _hdc = C(120, 140, 160, 255)
+                _x0 = 40; _xend = W - 40
+                _gap = int(tw(mono, " ", 15)) * 2 + 6
+                def _colw(hdr, vals, vsz, vfont):
+                    _w = tw(mono, hdr, 15)
+                    for _v in vals:
+                        _w = max(_w, tw(vfont, _v, vsz))
+                    return int(_w)
+                _phy_vals = ["%s / %s" % (c["phy"], c["iface"]) for c in mon_cards]
+                _usb_vals = [(c.get("usb_port") or "built-in")[:16] for c in mon_cards]
+                _chn_vals = ["%d" % len(plan["per_card"].get(c["phy"], {}).get("channels", []))
+                             for c in mon_cards]
+                _cyc_vals = ["%d ms" % plan["per_card"].get(c["phy"], {}).get("cycle_ms", 0)
+                             for c in mon_cards]
+                _pick_w = int(tw(monoB, "[x]", 18))
+                _cols = [["phy", _colw("PHY / IFACE", _phy_vals, 17, mono), "PHY / IFACE"],
+                         ["usb", _colw("USB PORT", _usb_vals, 17, mono), "USB PORT"],
+                         ["cls", _colw("CLASS", ["SUPPORTED", "candidate", "NO DRIVER"], 15, monoB), "CLASS"],
+                         ["lnk", _colw("LINK", ["DOWN", "UP"], 16, monoB), "LINK"],
+                         ["chn", _colw("CHANS", _chn_vals or ["0"], 18, monoB), "CHANS"],
+                         ["cyc", _colw("CYCLE", _cyc_vals or ["0 ms"], 17, mono), "CYCLE"]]
+                _model_min = int(tw(monoB, "MMMMMMMM", 19))   # keep ~8 model chars readable
+                _model_nat = max(_model_min, _colw("MODEL", [c["model"] or "?" for c in mon_cards], 19, monoB))
+                def _rowfits(cols):                           # fits with MODEL at its minimum?
+                    return (_pick_w + _gap + _model_min + _gap
+                            + sum(w for _, w, _ in cols) + _gap * len(cols)) <= (_xend - _x0)
+                for _dk in ("cyc", "chn", "lnk"):
+                    if _rowfits(_cols):
+                        break
+                    _cols = [cc for cc in _cols if cc[0] != _dk]
+                _fixed = sum(w for _, w, _ in _cols) + _gap * len(_cols)
+                # MODEL takes its natural width (so the columns sit left, trailing space
+                # on the right) and only shrinks toward the minimum when space is tight.
+                _slack = (_xend - _x0) - _pick_w - _gap - _gap - _fixed
+                _model_w = max(_model_min, min(_model_nat, _slack))
+                _x_pick = _x0
+                _x_model = _x0 + _pick_w + _gap
+                _colx = {}; _cx = _x_model + _model_w + _gap
+                for _ck, _cw, _ch in _cols:
+                    _colx[_ck] = _cx; _cx += _cw + _gap
+                _cwid = {k: w for k, w, _ in _cols}
                 # column headers
-                _hy = 150
-                for _cx, _cl in ((40, "PICK"), (84, "MODEL"), (300, "PHY / IFACE"), (500, "USB PORT"),
-                                 (650, "CLASS"), (812, "LINK"), (900, "CHANS"), (1040, "CYCLE")):
-                    text(mono, _cl, _cx, _hy, 15, C(120, 140, 160, 255))
+                text(mono, "PICK", _x_pick, _hy, 15, _hdc)
+                text(mono, "MODEL", _x_model, _hy, 15, _hdc)
+                for _ck, _cw, _ch in _cols:
+                    text(mono, _ch, _colx[_ck], _hy, 15, _hdc)
                 draw_line(40, _hy + 22, W - 40, _hy + 22, EDGE)
                 _m2y = line_h(19, 2)                     # the card's 2nd line sits below the 1st
                 _mrh = max(48, _m2y + line_h(14, 4))     # scaled 2-line card height
@@ -4479,9 +4565,10 @@ def main():
                 for i, c in enumerate(mon_cards[mon_scroll:mon_scroll + _rows_fit]):
                     _idx = mon_scroll + i
                     ry = _hy + 36 + i * _mrh
-                    if _idx == mon_sel:          # highlight the cursor row
-                        draw_rectangle(24, ry - 4, W - 48, 44, C(34, 211, 219, 26))
-                        draw_rectangle(24, ry - 4, 3, 44, TEAL)
+                    if _idx == mon_sel:          # highlight the cursor row (height tracks the scaled row)
+                        _hh = _mrh - 4
+                        draw_rectangle(24, ry - 4, W - 48, _hh, C(34, 211, 219, 26))
+                        draw_rectangle(24, ry - 4, 3, _hh, TEAL)
                     _pc = plan["per_card"].get(c["phy"], {"channels": [], "cycle_ms": 0})
                     _qual = c["qualified"]
                     _ex = c.get("excluded", "")
@@ -4489,32 +4576,27 @@ def main():
                     _pick_ok = bk.monitor_pick_check(c)[0]  # the backend is the single rule
                     _picked = (c["phy"], c.get("mac", "")) in mon_pick
                     if _pick_ok or _picked:      # checkbox on pickable cards and on any pick
-                        text(monoB, "[x]" if _picked else "[ ]", 40, ry, 18,
+                        text(monoB, "[x]" if _picked else "[ ]", _x_pick, ry, 18,
                              SUCCESS if _picked else DIM)
-                    _model = clip_px(mono, (c["model"] or "?"), 19, 300 - 84 - 10)
-                    text(monoB, _model, 84, ry, 19, DIM if _ex else (SUCCESS if _qual else WARN))
-                    _mx = 84 + int(tw(monoB, _model, 19)) + 10
-                    _pm = mon_pin_mode.get(c["phy"])      # [P] pin band mode: show PIN 2.4 / PIN 5
-                    if _pm and _mx < 288:
-                        _plbl = "PIN " + _pm
-                        text(monoB, _plbl, _mx, ry + 2, 15, ICE)
-                        _mx += int(tw(monoB, _plbl, 15)) + 10
-                    if _pref_phy and c["phy"] == _pref_phy and _mx < 288:   # the remembered host card
-                        text(monoB, "PREFERRED", _mx, ry + 2, 14, ICE)
-                        _mx += int(tw(monoB, "PREFERRED", 14)) + 10
-                    if c["phy"] in _run_phys and _mx < 288:                 # a card in the running test
-                        text(monoB, "ACTIVE", _mx, ry + 2, 14, SUCCESS)
-                        _mx += int(tw(monoB, "ACTIVE", 14)) + 10
-                    if _qual and c.get("driver") and _mx < 288:
-                        text(mono, c["driver"][:12], _mx, ry + 3, 14, DIM)
-                    text(mono, "%s / %s" % (c["phy"], c["iface"]), 300, ry, 17, TXT)
-                    text(mono, (c["usb_port"] or "built-in")[:16], 500, ry, 17, DIM)
-                    text(monoB, "NO DRIVER" if _nodrv else ("SUPPORTED" if _qual else "candidate"),
-                         650, ry, 15, DANGER if _nodrv else (SUCCESS if _qual else WARN))
-                    text(monoB, "UP" if c["up"] else "DOWN", 812, ry, 16,
-                         SUCCESS if c["up"] else DIM)
-                    text(monoB, "%d" % len(_pc["channels"]), 900, ry, 18, TEAL)
-                    text(mono, "%d ms" % _pc["cycle_ms"], 1040, ry, 17, ICE)
+                    _model = clip_px(monoB, (c["model"] or "?"), 19, _model_w)
+                    text(monoB, _model, _x_model, ry, 19, DIM if _ex else (SUCCESS if _qual else WARN))
+                    _pm = mon_pin_mode.get(c["phy"])      # [P] pin band mode -> PIN badge on line 2
+                    if "phy" in _colx:
+                        text(mono, clip_px(mono, "%s / %s" % (c["phy"], c["iface"]), 17, _cwid["phy"]),
+                             _colx["phy"], ry, 17, TXT)
+                    if "usb" in _colx:
+                        text(mono, clip_px(mono, (c["usb_port"] or "built-in")[:16], 17, _cwid["usb"]),
+                             _colx["usb"], ry, 17, DIM)
+                    if "cls" in _colx:
+                        text(monoB, "NO DRIVER" if _nodrv else ("SUPPORTED" if _qual else "candidate"),
+                             _colx["cls"], ry, 15, DANGER if _nodrv else (SUCCESS if _qual else WARN))
+                    if "lnk" in _colx:
+                        text(monoB, "UP" if c["up"] else "DOWN", _colx["lnk"], ry, 16,
+                             SUCCESS if c["up"] else DIM)
+                    if "chn" in _colx:
+                        text(monoB, "%d" % len(_pc["channels"]), _colx["chn"], ry, 18, TEAL)
+                    if "cyc" in _colx:
+                        text(mono, "%d ms" % _pc["cycle_ms"], _colx["cyc"], ry, 17, ICE)
                     # second line: live per-card state while the test runs; after it, the
                     # card's final state until the result is cleared; else the plan / why left out
                     _cst = _mon_cstat.get(c["phy"])
@@ -4587,19 +4669,13 @@ def main():
                             _l2 = "NOT STARTED: " + (_le or "unknown"); _c2 = WARN
                         else:
                             _l2 = "UNCHANGED"; _c2 = DIM
-                    if _l2 is not None:          # measured with monoB, the font it is drawn with
-                        _fs = 14
-                        while _fs > 10 and tw(monoB, _l2, _fs) > W - 120: _fs -= 1
-                        while len(_l2) > 10 and tw(monoB, _l2, _fs) > W - 120:
-                            _l2 = _l2[:-6] + "..."
-                        text(monoB, _l2, 84, ry + _m2y, _fs, _c2)
+                    # work out the 2nd-line content (state / why-excluded / channel plan)
+                    if _l2 is not None:
+                        _s2, _f2 = _l2, monoB
                     elif _ex:
-                        _xl = ("NO DRIVER - [D] loads it until reboot" if _nodrv
+                        _s2 = ("NO DRIVER - [D] loads it until reboot" if _nodrv
                                else "NOT USED: " + _ex)
-                        _xs = 14
-                        while _xs > 10 and tw(mono, _xl, _xs) > W - 100:   # keep the hint whole
-                            _xs -= 1
-                        text(mono, _xl, 84, ry + _m2y, _xs, DANGER if _nodrv else WARN)
+                        _c2 = DANGER if _nodrv else WARN; _f2 = mono
                     else:
                         _cl = chplan.ranges(_pc["channels"]) or "-"
                         _bands = {chplan.BAND_24: (1,), chplan.BAND_5: (2,)}.get(mon_band, (1, 2))
@@ -4609,13 +4685,33 @@ def main():
                             _r = chplan.ranges([ch["number"] for ch in _fl if ch[_key]])
                             if _r:
                                 _ff += "   %s %s" % (_nm, _r)
-                        _line = "ch " + _cl + _ff
+                        _s2 = "ch " + _cl + _ff; _c2 = DIM; _f2 = mono
+                    # badges move to the START of line 2 so they never collide with the
+                    # PHY/IFACE column; drawn in their own colours, separated by " | "
+                    _by = ry + _m2y; _bx2 = _x_model; _bsz = 14
+                    _segs = []
+                    if _pm:
+                        _segs.append(("PIN " + _pm, ICE))
+                    if _pref_phy and c["phy"] == _pref_phy:
+                        _segs.append(("PREFERRED", ICE))
+                    if c["phy"] in _run_phys:
+                        _segs.append(("ACTIVE", SUCCESS))
+                    if _qual and c.get("driver"):
+                        _segs.append((c["driver"][:16], DIM))
+                    for _si, (_bt, _bc) in enumerate(_segs):
+                        if _bx2 > _xend - 40:        # ran out of room for more badges
+                            break
+                        if _si > 0:
+                            text(mono, " | ", _bx2, _by, _bsz, DIM); _bx2 += int(tw(mono, " | ", _bsz))
+                        text(monoB, _bt, _bx2, _by, _bsz, _bc); _bx2 += int(tw(monoB, _bt, _bsz))
+                    if _segs and _s2:                # separator before the content line
+                        text(mono, " | ", _bx2, _by, _bsz, DIM); _bx2 += int(tw(mono, " | ", _bsz))
+                    # draw the content after the badges, shrunk then clipped to the row width
+                    _avail2 = _xend - _bx2
+                    if _s2 and _avail2 > 24:     # skip if badges already filled the row
                         _fs = 14
-                        while _fs > 10 and tw(mono, _line, _fs) > W - 120:   # shrink to fit, then cut
-                            _fs -= 1
-                        while len(_line) > 10 and tw(mono, _line, _fs) > W - 120:
-                            _line = _line[:-6] + "..."
-                        text(mono, _line, 84, ry + _m2y, _fs, DIM)
+                        while _fs > 10 and tw(_f2, _s2, _fs) > _avail2: _fs -= 1
+                        text(_f2, clip_px(_f2, _s2, _fs, _avail2), _bx2, _by, _fs, _c2)
                 _lb = _hy + 36 + _rows_fit * _mrh          # just under the card list
                 if len(mon_cards) > _rows_fit:
                     text(mono, "cards %d-%d of %d   [UP/DOWN] scroll" % (
@@ -4673,7 +4769,7 @@ def main():
                 if _wds is not None:
                     _wdsf = 16
                     while _wdsf > 11 and 640 + tw(monoB, _wds, _wdsf) > W - 44: _wdsf -= 1
-                    text(monoB, _wds, 640, _ty + 10, _wdsf, _wdc)
+                    text(monoB, clip_px(monoB, _wds, _wdsf, W - 44 - 640), 640, _ty + 10, _wdsf, _wdc)
                 _cov = plan["coverage_pct"]
                 text(monoB, "COVERAGE", 44, _ty + 38, 16, DIM)
                 text(dispB, "%d%%" % _cov, 180, _ty + 30, 28,
@@ -4787,7 +4883,7 @@ def main():
             elif _ps == "done":
                 text(monoB, "LINKED", _cx - tw(monoB, "LINKED", 28) / 2, 280, 28, SUCCESS)
                 _u = bk.pair_user() or "your account"
-                _t4 = "connected as %s — key saved to secrets.conf" % _u
+                _t4 = "connected as %s - key saved to secrets.conf" % _u
                 text(mono, _t4, _cx - tw(mono, _t4, 18) / 2, 322, 18, ICE)
             elif _ps == "expired":
                 text(monoB, "CODE EXPIRED", _cx - tw(monoB, "CODE EXPIRED", 24) / 2, 290, 24, WARN)
@@ -4838,7 +4934,7 @@ def main():
                 _jp = 120 + int(110 * (0.5 + 0.5 * math.sin(t * 5)))
                 draw_rectangle_rounded(Rectangle(24, _top, W - 48, 40), 0.3, 8, C(46, 38, 8, 255))
                 draw_rectangle(24, _top, 4, 40, WARN)
-                _jt = ("NEW NODE REQUESTS TO JOIN   %s   —  press [A] to adopt into the fleet"
+                _jt = ("NEW NODE REQUESTS TO JOIN   %s - press [A] to adopt into the fleet"
                        % _cjoin[0])
                 text(monoB, _jt, 44, _top + 11, 17, C(WARN.r, WARN.g, WARN.b, _jp))
                 _top += 50
@@ -5008,9 +5104,9 @@ def main():
 
             # ---------- footer ----------
             _gfix = _sm["gps"]
-            text(mono, ("GPS: FIX — fleet hits stamped with position"
+            text(mono, ("GPS: FIX - fleet hits stamped with position"
                         if _gfix else
-                        "GPS: no fix (indoors?) — fleet hits still logged, mapped once a fix lands"),
+                        "GPS: no fix (indoors?) - fleet hits still logged, mapped once a fix lands"),
                  24, H - 52, 14, SUCCESS if _gfix else WARN)
             text(mono, "[UP/DN] node  [L/R] task  [A] adopt  [R] release  [E] export key  [X] stop  [ESC] hide",
                  24, H - 32, 15, TXT)
@@ -5042,7 +5138,7 @@ def main():
                          _ox + 30, _oy + 90, 18, WARN)
                     text(mono, "Adopt a node first, or copy the key here.", _ox + 30, _oy + 120, 16, DIM)
                 else:
-                    text(mono, "SECRET — show only to your own phone. Do NOT run the cluster",
+                    text(mono, "SECRET - show only to your own phone. Do NOT run the cluster",
                          _ox + 30, _oy + 58, 14, WARN)
                     text(mono, "on this rig AND the phone at the same time (they fight for nodes).",
                          _ox + 30, _oy + 78, 14, WARN)
@@ -5350,88 +5446,80 @@ def main():
         # MULTI-CARD MONITOR confirm modal (Y/N) — start / switch / load driver / forget preferred
         if mon_confirm is not None:
             draw_rectangle(0, 0, W, H, C(3, 5, 9, 205))
+            # All four variants build a title + a list of body lines (text, size, colour,
+            # font) and share one scaled vertical layout so nothing overlaps at LARGE/XL.
             if mon_confirm[0] == "start":
-                bw, bhh = 660, 210; bx = (W - bw) // 2; byv = (H - bhh) // 2
+                bw = 660; _pcol = TEAL; _ptitle = "START MONITOR TEST?"; _ptsz = 28
                 _pn = mon_confirm[1] or ("", "")        # (refuse_why, warn_line) from the power gate
-                # count only the picks that are still pickable right now
-                _nstart = sum(1 for c in mon_cards
+                _nstart = sum(1 for c in mon_cards      # only picks still pickable right now
                               if (c["phy"], c.get("mac", "")) in mon_pick and bk.monitor_pick_check(c)[0])
-                cyber_panel(bx, byv, bw, bhh, TEAL)
-                gtext(dispB, "START MONITOR TEST?", bx + 32, byv + 24, 28, HI, 1)
-                text(mono, "Put %d card(s) into monitor mode and hop channels?" % _nstart,
-                     bx + 32, byv + 70, 16, WARN)
-                text(mono, ("Only AP observations go to wardrive (no raw frames); nothing is sent."
-                            if bk.monitor_rx_wanted() else "Nothing is captured or sent."),
-                     bx + 32, byv + 94, 15, DIM)
-                text(mono, "Your internet card is never touched.", bx + 32, byv + 114, 15, DIM)
-                if _pn[0]:                              # under-voltage now -> [Y] will not start
-                    _pl = _pn[0]
-                    while len(_pl) > 10 and tw(monoB, _pl, 15) > bw - 64: _pl = _pl[:-4] + "..."
-                    text(monoB, _pl, bx + 32, byv + 138, 15, DANGER)
+                _pbody = [("Put %d card(s) into monitor mode and hop channels?" % _nstart, 16, WARN, mono),
+                          (("Only AP observations go to wardrive (no raw frames); nothing is sent."
+                            if bk.monitor_rx_wanted() else "Nothing is captured or sent."), 15, DIM, mono),
+                          ("Your internet card is never touched.", 15, DIM, mono)]
+                if _pn[0]:
+                    _pbody.append((_pn[0], 15, DANGER, monoB))
                 elif _pn[1]:
-                    _pl = _pn[1]
-                    while len(_pl) > 10 and tw(monoB, _pl, 15) > bw - 64: _pl = _pl[:-4] + "..."
-                    text(monoB, _pl, bx + 32, byv + 138, 15, WARN)
+                    _pbody.append((_pn[1], 15, WARN, monoB))
             elif mon_confirm[0] == "switch":
-                bw, bhh = 720, 212; bx = (W - bw) // 2; byv = (H - bhh) // 2
+                bw = 720; _pcol = ICE; _ptitle = "SWITCH CARDS?"; _ptsz = 28
                 _pn = mon_confirm[1] or ("", "")
                 _oldset = mon_confirm[2] if len(mon_confirm) > 2 else []
                 _newset = mon_confirm[3] if len(mon_confirm) > 3 else []
-                cyber_panel(bx, byv, bw, bhh, ICE)
-                gtext(dispB, "SWITCH CARDS?", bx + 32, byv + 24, 28, HI, 1)
                 _swl = "%s  ->  %s" % (", ".join(_oldset) or "-", ", ".join(_newset) or "-")
-                _swfs = 17
-                while _swfs > 11 and tw(monoB, _swl, _swfs) > bw - 64: _swfs -= 1
-                text(monoB, _swl, bx + 32, byv + 68, _swfs, WARN)
-                text(mono, "Receiving pauses a few seconds; the wardrive session continues.",
-                     bx + 32, byv + 96, 15, DIM)
+                _pbody = [(_swl, 17, WARN, monoB),
+                          ("Receiving pauses a few seconds; the wardrive session continues.", 15, DIM, mono)]
                 if _pn[0]:
-                    _pl = _pn[0]
-                    while len(_pl) > 10 and tw(monoB, _pl, 15) > bw - 64: _pl = _pl[:-4] + "..."
-                    text(monoB, _pl, bx + 32, byv + 122, 15, DANGER)
+                    _pbody.append((_pn[0], 15, DANGER, monoB))
                 elif _pn[1]:
-                    _pl = _pn[1]
-                    while len(_pl) > 10 and tw(monoB, _pl, 15) > bw - 64: _pl = _pl[:-4] + "..."
-                    text(monoB, _pl, bx + 32, byv + 122, 15, WARN)
+                    _pbody.append((_pn[1], 15, WARN, monoB))
             elif mon_confirm[0] == "clearpref":
-                bw, bhh = 640, 182; bx = (W - bw) // 2; byv = (H - bhh) // 2
+                bw = 640; _pcol = WARN; _ptitle = "FORGET PREFERRED CARD?"; _ptsz = 26
                 _prefm = bk.monitor_preferred(mon_cards).get("model") or ""
-                cyber_panel(bx, byv, bw, bhh, WARN)
-                gtext(dispB, "FORGET PREFERRED CARD?", bx + 32, byv + 24, 26, HI, 1)
-                text(mono, "Forget the preferred host card%s?" % (
-                     " (" + _prefm + ")" if _prefm else ""), bx + 32, byv + 74, 16, WARN)
-                text(mono, "The host Wi-Fi scan goes back to its default choice.",
-                     bx + 32, byv + 100, 15, DIM)
+                _pbody = [("Forget the preferred host card%s?" % (" (" + _prefm + ")" if _prefm else ""), 16, WARN, mono),
+                          ("The host Wi-Fi scan goes back to its default choice.", 15, DIM, mono)]
             else:
-                bw, bhh = 640, 188; bx = (W - bw) // 2; byv = (H - bhh) // 2
+                bw = 640; _pcol = WARN; _ptitle = "LOAD CARD DRIVER?"; _ptsz = 28
                 _dvm = mon_confirm[2] if len(mon_confirm) > 2 else ("this card", "")
-                cyber_panel(bx, byv, bw, bhh, WARN)
-                gtext(dispB, "LOAD CARD DRIVER?", bx + 32, byv + 24, 28, HI, 1)
-                text(mono, "Load the in-kernel driver %s for this %s until the next reboot?"
-                     % (_dvm[1] or "module", _dvm[0] or "card"),
-                     bx + 32, byv + 74, 16, WARN)
-                text(mono, "No system file is changed.", bx + 32, byv + 100, 15, DIM)
-            gtext(dispB, "[Y] YES", bx + 32, byv + bhh - 46, 26, SUCCESS, 1)
-            gtext(dispB, "[N] NO", bx + bw - 150, byv + bhh - 46, 26, TEAL, 1)
+                _pbody = [("Load the in-kernel driver %s for this %s until the next reboot?"
+                           % (_dvm[1] or "module", _dvm[0] or "card"), 16, WARN, mono),
+                          ("No system file is changed.", 15, DIM, mono)]
+            bhh = 24 + line_h(_ptsz, 14) + sum(line_h(_s) for _, _s, _, _ in _pbody) + line_h(26, 14) + 12
+            bx = (W - bw) // 2; byv = (H - bhh) // 2
+            cyber_panel(bx, byv, bw, bhh, _pcol)
+            gtext(dispB, clip_px(dispB, _ptitle, _ptsz, bw - 64, 1), bx + 32, byv + 24, _ptsz, HI, 1)
+            _cy = byv + 24 + line_h(_ptsz, 14)
+            for _bt, _bs, _bc, _bf in _pbody:
+                text(_bf, clip_px(_bf, _bt, _bs, bw - 64), bx + 32, _cy, _bs, _bc)
+                _cy += line_h(_bs)
+            gtext(dispB, "[Y] YES", bx + 32, _cy, 26, SUCCESS, 1)
+            gtext(dispB, "[N] NO", bx + bw - 150, _cy, 26, TEAL, 1)
 
         # RESTORE-DATA confirm modal (Y/N)
         if confirm_restore:
             draw_rectangle(0, 0, W, H, C(3, 5, 9, 205))
-            bw, bhh = 560, 176; bx = (W - bw) // 2; byv = (H - bhh) // 2
+            # vertical rhythm scales with Text size so nothing overlaps at LARGE / XL
+            bw = 560
+            bhh = 26 + line_h(30, 14) + line_h(15) * 2 + line_h(26, 12) + 20
+            bx = (W - bw) // 2; byv = (H - bhh) // 2
             cyber_panel(bx, byv, bw, bhh, DANGER)
             gtext(dispB, "RESTORE DATA?", bx + 32, byv + 26, 30, HI, 1)
-            text(mono, "Replaces loot/XP/badges/chat with the newest backup.", bx + 32, byv + 70, 15, WARN)
-            text(mono, "Current data is kept at loot.pre-restore. App restarts.", bx + 32, byv + 92, 15, DIM)
-            gtext(dispB, "[Y] YES", bx + 32, byv + 124, 26, DANGER, 1)
-            gtext(dispB, "[N] NO", bx + bw - 150, byv + 124, 26, TEAL, 1)
+            _cy = byv + 26 + line_h(30, 14)
+            text(mono, "Replaces loot/XP/badges/chat with the newest backup.", bx + 32, _cy, 15, WARN); _cy += line_h(15)
+            text(mono, "Current data is kept at loot.pre-restore. App restarts.", bx + 32, _cy, 15, DIM); _cy += line_h(15)
+            gtext(dispB, "[Y] YES", bx + 32, _cy, 26, DANGER, 1)
+            gtext(dispB, "[N] NO", bx + bw - 150, _cy, 26, TEAL, 1)
 
         # DELETE-SESSION confirm modal (Y/N) — permanent, so it spells out cost
         if confirm_del is not None:
             draw_rectangle(0, 0, W, H, C(3, 5, 9, 205))
-            bw, bhh = 620, 212; bx = (W - bw) // 2; byv = (H - bhh) // 2
+            bw = 620
+            bhh = 24 + line_h(30, 12) + line_h(16) + line_h(14) * 2 + line_h(15) + line_h(26, 12) + 16
+            bx = (W - bw) // 2; byv = (H - bhh) // 2
             cyber_panel(bx, byv, bw, bhh, DANGER)
             gtext(dispB, "DELETE SESSION?", bx + 32, byv + 24, 30, HI, 1)
-            text(mono, confirm_del, bx + 32, byv + 66, 16, WARN)
+            _cy = byv + 24 + line_h(30, 12)
+            text(mono, clip_px(mono, confirm_del, 16, bw - 64), bx + 32, _cy, 16, WARN); _cy += line_h(16)
             if _del_size_name != confirm_del:     # measure the dir ONCE, not every frame
                 _del_size_name = confirm_del
                 _del_size_val = bk.session_size(confirm_del)
@@ -5445,28 +5533,33 @@ def main():
                         _c.get("wifi", 0), _c.get("bt", 0), _c.get("hs", 0),
                         _c.get("mc", 0), _c.get("adsb", 0))
                     break
-            text(mono, "%s%s" % (_szt, _cnt), bx + 32, byv + 90, 14, DIM)
+            text(mono, clip_px(mono, "%s%s" % (_szt, _cnt), 14, bw - 64), bx + 32, _cy, 14, DIM); _cy += line_h(14)
             if bk.session_uploaded(confirm_del):
                 # The portal only receives wardrive/ADS-B/mesh ROWS. PCAPs and other
                 # local files are NOT uploaded, so don't claim a full copy exists.
-                text(mono, "synced rows are on WDGWars - PCAPs/local files are NOT", bx + 32, byv + 116, 14, WARN)
+                text(mono, "synced rows are on WDGWars - PCAPs/local files are NOT", bx + 32, _cy, 14, WARN)
             else:
-                text(mono, "NOT uploaded - this is the only copy", bx + 32, byv + 116, 14, DANGER)
-            text(mono, "Permanent. Deletes ALL local files; cannot be recovered.", bx + 32, byv + 138, 15, WARN)
-            gtext(dispB, "[Y] DELETE", bx + 32, byv + 166, 26, DANGER, 1)
-            gtext(dispB, "[N] KEEP", bx + bw - 176, byv + 166, 26, TEAL, 1)
+                text(mono, "NOT uploaded - this is the only copy", bx + 32, _cy, 14, DANGER)
+            _cy += line_h(14)
+            text(mono, "Permanent. Deletes ALL local files; cannot be recovered.", bx + 32, _cy, 15, WARN); _cy += line_h(15)
+            gtext(dispB, "[Y] DELETE", bx + 32, _cy, 26, DANGER, 1)
+            gtext(dispB, "[N] KEEP", bx + bw - 176, _cy, 26, TEAL, 1)
 
         # addon hardware-dependency prompt (module OFF -> enable?)
         if dep_prompt:
             _dp_kind, _dp_lbl, _dp_addon = dep_prompt[1], dep_prompt[2], dep_prompt[3]
             draw_rectangle(0, 0, W, H, C(3, 5, 9, 205))
-            dbw, dbh = 640, 184; dbx = (W - dbw) // 2; dby = (H - dbh) // 2
+            dbw = 640
+            dbh = 24 + line_h(26, 14) + line_h(16) + line_h(15) + line_h(24, 12) + 16
+            dbx = (W - dbw) // 2; dby = (H - dbh) // 2
             cyber_panel(dbx, dby, dbw, dbh, WARN)
-            gtext(dispB, "%s NEEDS %s" % (_dp_addon.upper(), _dp_lbl.upper()), dbx + 32, dby + 24, 26, HI, 1)
-            text(mono, "The %s module is currently OFF." % _dp_lbl, dbx + 32, dby + 68, 16, WARN)
-            text(mono, "Enable %s and open %s?" % (_dp_lbl, _dp_addon), dbx + 32, dby + 92, 15, DIM)
-            gtext(dispB, "[Y] ENABLE", dbx + 32, dby + 128, 24, SUCCESS, 1)
-            gtext(dispB, "[N] CANCEL", dbx + dbw - 196, dby + 128, 24, TEAL, 1)
+            gtext(dispB, clip_px(dispB, "%s NEEDS %s" % (_dp_addon.upper(), _dp_lbl.upper()), 26, dbw - 64, 1),
+                  dbx + 32, dby + 24, 26, HI, 1)
+            _cy = dby + 24 + line_h(26, 14)
+            text(mono, "The %s module is currently OFF." % _dp_lbl, dbx + 32, _cy, 16, WARN); _cy += line_h(16)
+            text(mono, "Enable %s and open %s?" % (_dp_lbl, _dp_addon), dbx + 32, _cy, 15, DIM); _cy += line_h(15)
+            gtext(dispB, "[Y] ENABLE", dbx + 32, _cy, 24, SUCCESS, 1)
+            gtext(dispB, "[N] CANCEL", dbx + dbw - 196, _cy, 24, TEAL, 1)
 
         end_texture_mode()
 
