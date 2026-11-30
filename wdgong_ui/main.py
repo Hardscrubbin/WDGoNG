@@ -1421,6 +1421,41 @@ def main():
         _want = _SDR_ITEM_MODE.get(key)
         return bool(_want) and bk.sdr_on() and _want in bk.sdr_mode().split("+")
 
+    # Background services / toggles that are host actions (never in running_keys):
+    # state_key -> live check. The menu marks them like a running item.
+    _HOST_ON = {
+        "_cluster_scr":   lambda: bk.cluster_active(),
+        "dragon_drain":   lambda: bk.dragon_running(),
+        "mitm":           lambda: bk.mitm_running(),
+        "_lora_mesh":     lambda: bk.mesh_running(),
+        "_flipper":       lambda: bk.flipper_connected(),
+        "_subghz":        lambda: bk.subghz_connected(),
+        "_watch":         lambda: bk.watch_connected(),
+        "_prox_toggle":   lambda: bk.prox_on(),
+        "_mute_toggle":   lambda: bk.is_muted(),
+        "_gps_toggle":    lambda: bk.gps_on,
+        "_lora_toggle":   lambda: bk.lora_rail(),
+        "_sdr_toggle":    lambda: bk.sdr_enabled(),
+        "_multicard_mon": lambda: bk.monitor_active(),
+    }
+
+    def _item_state(key, in_running):
+        """(lit, badge) for a menu row: lit = draw it as running; badge = the short
+        word after the dot ('' = none). Settings show their value instead."""
+        if key == "_text_size":
+            return False, _scale_name[0]
+        if key == "_keyhunt_beep":
+            return False, ("OFF", "LOW", "LOUD")[max(0, min(2, bk.keyhunt_beep_level()))]
+        if key == "_multicard_mon" and bk.monitor_active():
+            return True, "TEST"
+        if key == "_mute_toggle":
+            return (True, "MUTED") if bk.is_muted() else (False, "")
+        try:
+            on = in_running or _host_item_on(key) or bool(_HOST_ON.get(key, lambda: False)())
+        except Exception:
+            on = in_running
+        return on, ("ON" if on else "")
+
     def _mon_pin_nums(c, mode):
         """Tunable channel numbers of card `c` in band `mode` ("2.4" / "5"); [] otherwise."""
         key = {"2.4": "band24", "5": "band5"}.get(mode)
@@ -3115,20 +3150,277 @@ def main():
                 text(monoB, lab, bx + 9, byb + 5, 18, col)
                 bx += bwc + 8
 
-        # radio icon on the map when LoRa / SDR radio is live (animated waves)
-        if (bk.lora_on() or bk.sdr_on()) and not field:
-            rix, riy = mapx0 + 34, by1 - 70
-            halo(rix, riy, PURPLE, ((16, 30), (10, 40)))
-            draw_rectangle(rix - 7, riy, 14, 11, PURPLE)              # radio body
-            draw_rectangle(rix - 5, riy + 2, 10, 4, C(10, 16, 24, 255))
-            draw_line_ex(Vector2(rix + 5, riy), Vector2(rix + 11, riy - 11), 2, PURPLE)  # antenna
-            draw_circle(rix + 11, riy - 11, 2, ICE)
-            waves = 1 + int(t * 3) % 3
-            for wv in range(waves):                                   # signal waves
-                rr = 7 + wv * 5
-                draw_ring(Vector2(rix + 11, riy - 11), rr, rr + 1.5, -60, 60, 16,
-                          C(130, 220, 255, int(160 * (1 - wv / 3.0))))
-            text(mono, "LoRa" if bk.lora_on() else "RADIO", rix - 14, riy + 15, 12, PURPLE)
+        # ACTIVE SERVICES TRAY — a compact bottom-left column of small vector
+        # glyphs, one per running background service, each with a bold label and
+        # a gentle "live" pulse. Grows UPWARD from just above the badge row so it
+        # never collides with the top-left status/ADS-B/prox panels, the top-right
+        # Z: readouts, or the bottom-right zoom/cluster hints. Folds in the old
+        # purple RADIO sprite (LoRa / unknown-SDR fall back to a radio glyph).
+        def _draw_service_tray():
+            sc = _scale_box[0]
+            items = []            # (kind, label, colour, sub)
+            if bk.sdr_on():
+                parts = bk.sdr_mode().lower().split("+")
+                had_sdr = False
+                if _adsb_live:
+                    items.append(("plane", "ADS-B", TEAL,
+                                  "%d/%d" % (len(_acs), bk.aircraft_total())))
+                    had_sdr = True
+                if "433" in parts:
+                    items.append(("wave", "433", C(120, 220, 120), None)); had_sdr = True
+                if "grab433" in parts:
+                    items.append(("wave", "CAP", WARN, None)); had_sdr = True
+                if "keyhunt" in parts:
+                    items.append(("hunt", "HUNT", WARN, None)); had_sdr = True
+                if "emergency" in parts:
+                    items.append(("siren", "SVC", DANGER, None)); had_sdr = True
+                if not had_sdr:                               # SDR up, unknown mode
+                    items.append(("radio", "RADIO", ICE, None))
+            if bk.mesh_running():
+                items.append(("mesh", "MESH", PURPLE, None))
+            if bk.cluster_active():
+                items.append(("nodes", "CLUSTER", TEAL, None))
+            if bk.monitor_active():
+                items.append(("cards", "MONITOR", ICE, None))
+            if "wardriving" in running_keys:
+                items.append(("pin", "WARDRIVE", TEAL, None))
+            elif "bt_scanning" in running_keys:
+                items.append(("pin", "BT SCAN", ICE, None))
+            if bk.dragon_running():
+                items.append(("bolt", "DRAGON", DANGER, None))
+            if bk.mitm_running():
+                items.append(("bolt", "MITM", DANGER, None))
+            if bk.prox_on():
+                items.append(("prox", "PROX", MAGENTA, None))
+            if bk.watch_connected():
+                items.append(("watch", "WATCH", SUCCESS, None))
+            if bk.flipper_connected():
+                items.append(("flip", "FLIPPER", WARN, None))
+            if bk.subghz_connected():
+                items.append(("rf", "RF", MAGENTA, None))
+            if not items:
+                return
+
+            lsz = 14                                  # label size (>= HUD sizes)
+            lh = int(lsz * sc)                        # scaled label pixel height
+            rh = max(int(20 * sc), lh + int(6 * sc))  # row height
+            rgap = int(3 * sc); pad = int(6 * sc)
+            gs = int(20 * sc)                         # glyph cell width
+            r = max(5, int(7 * sc))                   # glyph radius
+            th = max(1, int(round(1.4 * sc)))         # stroke thickness
+            x0 = mapx0 + 16
+            n = len(items)
+
+            # widest labelled row -> one labelled column's content width
+            maxw = 0.0
+            for _k, lab, _c, sub in items:
+                w = tw(monoB, lab, lsz)
+                if sub:
+                    w += int(5 * sc) + tw(mono, sub, 12)
+                if w > maxw:
+                    maxw = w
+            colw = gs + int(6 * sc) + int(maxw)
+
+            # --- VERTICAL ENVELOPE ---------------------------------------------
+            # Never rise above the real bottom of whatever top-left map panels are
+            # drawn right now (so a short stack keeps the clean single column but a
+            # tall 433-HUNTER panel is respected), and never under the HUD. Never
+            # drop under the badge strip / console line at the bottom.
+            _parts = bk.sdr_mode().lower().split("+") if bk.sdr_on() else []
+            panel_bottom = by0 + 56                       # status readout
+            if _adsb_live:
+                panel_bottom = max(panel_bottom, by0 + 101)   # ADS-B RADAR panel
+            if not hunt_full:
+                if "grab433" in _parts:
+                    panel_bottom = max(panel_bottom, by0 + 122)   # 433 CAPTURE panel
+                if "keyhunt" in _parts:
+                    panel_bottom = max(panel_bottom, by0 + 214)   # 433 HUNTER panel
+            if bk.prox_on():
+                panel_bottom = max(panel_bottom, by0 + 150)   # proximity pager
+            top_limit = panel_bottom + int(8 * sc)
+
+            badges_present = bool(bk.badges())            # badges draw regardless of menu
+            bottom = (by1 - 40) if badges_present else (by1 - 10)
+            avail_h = bottom - top_limit
+
+            # --- HORIZONTAL ENVELOPE -------------------------------------------
+            # Menu open narrows the map and the [+/-] zoom / [C] Cluster Select
+            # pills sit bottom-right, so a multi-column / grid tray must stay in the
+            # left strip. Single labelled column is always narrow enough.
+            right_limit = (mapx0 + int((W - mapx0) * 0.30)) if menu_open else (W - 24)
+            avail_w = right_limit - x0
+            col_gap = int(10 * sc)
+
+            def _fit_rows(rows):
+                return rows * rh + (rows - 1) * rgap
+
+            # Pick a layout: single column -> two labelled columns -> icon grid.
+            mode = "col"; ncols = 1; rows_per = n
+            if _fit_rows(n) + pad > avail_h:
+                rows2 = (n + 1) // 2
+                if (_fit_rows(rows2) + pad <= avail_h
+                        and (2 * colw + col_gap) <= avail_w):
+                    ncols = 2; rows_per = rows2
+                else:
+                    mode = "grid"
+
+            def _glyph(kind, cx, cy, col):
+                rf = float(r); ix, iy = int(cx), int(cy)
+                if kind == "plane":
+                    draw_line_ex(Vector2(cx, cy - rf), Vector2(cx, cy + rf), th, col)
+                    draw_line_ex(Vector2(cx - rf, cy - rf * 0.2),
+                                 Vector2(cx + rf, cy - rf * 0.2), th, col)
+                    draw_line_ex(Vector2(cx - rf * 0.45, cy + rf * 0.7),
+                                 Vector2(cx + rf * 0.45, cy + rf * 0.7), th, col)
+                    draw_circle(ix, int(cy - rf), max(1, th), col)
+                elif kind in ("wave", "rf"):
+                    bx = cx - rf * 0.1
+                    draw_line_ex(Vector2(bx, cy + rf), Vector2(bx, cy - rf * 0.3), th, col)
+                    draw_circle(int(bx), int(cy + rf), max(1, th), col)
+                    top = Vector2(bx, cy - rf * 0.3)
+                    for kk in range(2):
+                        rr = rf * (0.5 + kk * 0.45)
+                        draw_ring(top, rr, rr + th, -55, 55, 14,
+                                  C(col.r, col.g, col.b, 220 - kk * 70))
+                elif kind == "hunt":
+                    draw_circle_lines(ix, iy, int(rf), col)
+                    draw_line_ex(Vector2(cx - rf, cy), Vector2(cx + rf, cy), 1, col)
+                    draw_line_ex(Vector2(cx, cy - rf), Vector2(cx, cy + rf), 1, col)
+                    draw_circle(ix, iy, max(1, int(rf * 0.25)), col)
+                elif kind == "siren":
+                    c2 = DANGER if int(t * 2) % 2 else ICE
+                    draw_circle(ix, iy, int(rf * 0.75), c2)
+                    draw_rectangle(int(cx - rf * 0.8), iy, int(rf * 1.6), int(rf * 0.5), col)
+                elif kind == "mesh":
+                    p1 = (cx, cy - rf); p2 = (cx - rf * 0.9, cy + rf * 0.65)
+                    p3 = (cx + rf * 0.9, cy + rf * 0.65)
+                    for a, b in ((p1, p2), (p2, p3), (p3, p1)):
+                        draw_line_ex(Vector2(*a), Vector2(*b), 1,
+                                     C(col.r, col.g, col.b, 160))
+                    for p in (p1, p2, p3):
+                        draw_circle(int(p[0]), int(p[1]), max(2, int(rf * 0.35)), col)
+                elif kind == "nodes":
+                    draw_circle(ix, iy, max(2, int(rf * 0.4)), col)
+                    for ang in (0, 120, 240):
+                        a = math.radians(ang + t * 40)
+                        sxp = cx + math.cos(a) * rf; syp = cy + math.sin(a) * rf
+                        draw_line_ex(Vector2(cx, cy), Vector2(sxp, syp), 1,
+                                     C(col.r, col.g, col.b, 150))
+                        draw_circle(int(sxp), int(syp), max(1, int(rf * 0.28)), col)
+                elif kind == "cards":
+                    draw_rectangle_rounded(Rectangle(cx - rf * 0.7, cy - rf * 0.2,
+                                                     rf * 1.4, rf * 1.0), 0.3, 4,
+                                           C(col.r, col.g, col.b, 120))
+                    draw_rectangle_rounded(Rectangle(cx - rf * 0.9, cy - rf * 0.6,
+                                                     rf * 1.4, rf * 1.0), 0.3, 4,
+                                           C(col.r, col.g, col.b, 70))
+                    draw_rectangle_lines_ex(Rectangle(cx - rf * 0.9, cy - rf * 0.6,
+                                                      rf * 1.4, rf * 1.0), 1, col)
+                elif kind == "bolt":
+                    draw_line_ex(Vector2(cx - rf * 0.2, cy - rf),
+                                 Vector2(cx + rf * 0.25, cy - rf * 0.1), th + 1, col)
+                    draw_line_ex(Vector2(cx + rf * 0.25, cy - rf * 0.1),
+                                 Vector2(cx - rf * 0.25, cy + rf * 0.1), th + 1, col)
+                    draw_line_ex(Vector2(cx - rf * 0.25, cy + rf * 0.1),
+                                 Vector2(cx + rf * 0.2, cy + rf), th + 1, col)
+                elif kind == "prox":
+                    pr = (t * 1.3) % 1.0
+                    draw_circle_lines(ix, iy, int(rf * (0.4 + pr * 0.9)),
+                                      C(col.r, col.g, col.b, int(200 * (1 - pr))))
+                    draw_circle_lines(ix, iy, int(rf * 0.4), col)
+                    draw_circle(ix, iy, max(1, int(rf * 0.2)), col)
+                elif kind == "watch":
+                    draw_rectangle_rounded(Rectangle(cx - rf * 0.55, cy - rf * 0.55,
+                                                     rf * 1.1, rf * 1.1), 0.35, 5,
+                                           C(col.r, col.g, col.b, 90))
+                    draw_rectangle_lines_ex(Rectangle(cx - rf * 0.55, cy - rf * 0.55,
+                                                      rf * 1.1, rf * 1.1), 1, col)
+                    draw_line_ex(Vector2(cx - rf * 0.3, cy - rf),
+                                 Vector2(cx + rf * 0.3, cy - rf), th, col)
+                    draw_line_ex(Vector2(cx - rf * 0.3, cy + rf),
+                                 Vector2(cx + rf * 0.3, cy + rf), th, col)
+                    draw_circle(ix, iy, max(1, int(rf * 0.18)), col)
+                elif kind == "flip":
+                    draw_rectangle_rounded(Rectangle(cx - rf * 0.7, cy - rf * 0.6,
+                                                     rf * 1.4, rf * 1.2), 0.3, 5,
+                                           C(col.r, col.g, col.b, 110))
+                    draw_rectangle_lines_ex(Rectangle(cx - rf * 0.7, cy - rf * 0.6,
+                                                      rf * 1.4, rf * 1.2), 1, col)
+                    draw_circle(int(cx - rf * 0.25), int(cy - rf * 0.1),
+                                max(1, int(rf * 0.18)), col)
+                    draw_circle(int(cx + rf * 0.25), int(cy - rf * 0.1),
+                                max(1, int(rf * 0.18)), col)
+                elif kind == "pin":
+                    draw_circle(ix, int(cy - rf * 0.25), int(rf * 0.55),
+                                C(col.r, col.g, col.b, 120))
+                    draw_circle_lines(ix, int(cy - rf * 0.25), int(rf * 0.55), col)
+                    draw_triangle(Vector2(cx - rf * 0.4, cy + rf * 0.05),
+                                  Vector2(cx, cy + rf),
+                                  Vector2(cx + rf * 0.4, cy + rf * 0.05), col)
+                    draw_circle(ix, int(cy - rf * 0.25), max(1, int(rf * 0.2)), HI)
+                else:                                          # "radio"
+                    draw_rectangle(int(cx - rf * 0.7), iy, int(rf * 1.4),
+                                   int(rf * 0.9), col)
+                    draw_line_ex(Vector2(cx + rf * 0.4, cy),
+                                 Vector2(cx + rf * 0.9, cy - rf), th, col)
+                    draw_ring(Vector2(cx + rf * 0.9, cy - rf), rf * 0.4,
+                              rf * 0.4 + th, -55, 55, 12, col)
+
+            def _row(i, gx, cy, show_label):
+                kind, lab, col, sub = items[i]
+                pa = int(26 + 20 * math.sin(t * 3 + i * 0.7))   # gentle live pulse
+                halo(gx, cy, col, ((int(r * 1.6), max(0, pa)),
+                                   (int(r * 1.0), max(0, pa // 2))))
+                _glyph(kind, gx, cy, col)
+                if show_label:
+                    lx = gx - gs // 2 + gs + int(6 * sc)
+                    ly = cy - lh // 2
+                    text(monoB, lab, lx, ly, lsz, col)
+                    if sub:
+                        text(mono, sub, lx + tw(monoB, lab, lsz) + int(5 * sc),
+                             ly + int(2 * sc), 12, DIM)
+
+            if mode == "grid":
+                # icon-only cells, no labels: densest fall-back. Row-major, the
+                # whole block bottom-anchored and clamped inside both envelopes.
+                # Smaller cells than the labelled rows so the full set still fits
+                # the narrow left strip when the menu is open.
+                ggap = int(4 * sc)
+                gcs = max(int(16 * sc), 2 * r + ggap)   # cell holds the glyph
+                gstep = gcs + ggap
+                max_rows = max(1, int((avail_h - pad) // gstep))
+                max_cols = max(1, int(avail_w // gstep))
+                cols_g = max(1, min(max_cols, (n + max_rows - 1) // max_rows))
+                rows_g = min(max_rows, (n + cols_g - 1) // cols_g)
+                shown = min(n, cols_g * rows_g)
+                grid_w = cols_g * gcs + (cols_g - 1) * ggap
+                grid_h = rows_g * gcs + (rows_g - 1) * ggap
+                ctop = bottom - grid_h
+                draw_rectangle_rounded(Rectangle(float(x0 - pad), float(ctop - pad),
+                                                 float(grid_w + pad * 2),
+                                                 float(grid_h + pad)), 0.16, 6,
+                                       C(5, 8, 13, 205))
+                for i in range(shown):
+                    c = i % cols_g; rr = i // cols_g
+                    _row(i, x0 + c * gstep + gcs // 2, ctop + rr * gstep + gcs // 2, False)
+            else:
+                # 1 or 2 labelled columns, each bottom-anchored, filling top->bottom
+                block_h = rows_per * rh + (rows_per - 1) * rgap
+                back_w = ncols * colw + (ncols - 1) * col_gap
+                draw_rectangle_rounded(Rectangle(float(x0 - pad),
+                                                 float(bottom - block_h - pad),
+                                                 float(back_w + pad * 2),
+                                                 float(block_h + pad)), 0.16, 6,
+                                       C(5, 8, 13, 205))
+                for i in range(n):
+                    c = i // rows_per; k = i % rows_per
+                    rows_in_col = min(rows_per, n - c * rows_per)
+                    ctop = bottom - (rows_in_col * rh + (rows_in_col - 1) * rgap)
+                    gx = x0 + c * (colw + col_gap) + gs // 2
+                    _row(i, gx, ctop + k * (rh + rgap) + rh // 2, True)
+
+        if not field:
+            _draw_service_tray()
 
         # selected-cluster info chip (near the cluster, before drilling in)
         if 0 <= cluster_sel < len(clusters) and not cluster_drill:
@@ -3250,7 +3542,7 @@ def main():
                 it = items[i]
                 k, label, icmd, iskey = it[0], it[1], it[2], it[3]
                 on = i == sel; rowy = iy + (i - first) * rowh
-                run = iskey in running_keys or _host_item_on(iskey)
+                run, _badge = _item_state(iskey, iskey in running_keys)
                 if on:
                     draw_rectangle(ix, rowy - 3, mw - ix - 300, rowh - 2, C(tcol.r, tcol.g, tcol.b, 36))
                     draw_rectangle(ix, rowy - 3, 3, rowh - 2, tcol)
@@ -3260,10 +3552,11 @@ def main():
                 text(monoB, k, ix + 8 + (30 - tw(monoB, k, 18)) / 2, rowy + 1, 18, VOID if on else HI)
                 lcol = (DANGER if tname == "ATTACK" else SUCCESS) if run else (HI if on else TXT)
                 text(mono, label, ix + 50, rowy, fsz, lcol)
-                if run:                          # lit dot + "ON", like the old version's menu
+                if run or _badge:                # lit dot + "ON" (old version), or a setting's value
                     _ox = ix + 50 + int(tw(mono, label, fsz)) + 12
-                    draw_circle(_ox, rowy + rowh // 2, 4, SUCCESS)
-                    text(monoB, "ON", _ox + 10, rowy + 1, 15, SUCCESS)
+                    if run:
+                        draw_circle(_ox, rowy + rowh // 2, 4, SUCCESS)
+                    text(monoB, _badge, _ox + (10 if run else -2), rowy + 1, 15, SUCCESS if run else DIM)
             # scrollbar on the right of the list when it overflows the panel
             if len(items) > max_vis:
                 trk_x = mw - 306; trk_y = iy - 2; trk_h = max_vis * rowh

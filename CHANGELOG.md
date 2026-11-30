@@ -12,6 +12,14 @@ minor versions.
 
 ---
 
+## [0.12.9] — 2026-11-30
+
+### Added
+
+- Map: a service tray in the bottom-left corner shows an icon for every background service that is running (ADS-B with the aircraft count, 433 scanner / capture / hunter, emergency radio, LoRa mesh, cluster, multi-card monitor, Dragon Drain, MITM, proximity, PipBoy watch, Flipper, Monster RF). It never goes under the top bar or the map's top-left panels: with many services it switches to two columns, then to icons only. It replaces the old RADIO sprite.
+- Menu: every background service and toggle now shows its state: running items are lit with a green **ON** (Cluster Wardrive, Dragon Drain, MITM, Mesh Messaging, Flipper, Monster RF, PipBoy Watch, Proximity, GPS / LoRa / SDR power), Multi-Card shows **TEST**, Mute shows **MUTED**, and 433 Beep and Text size show their current value.
+
+
 ## [0.12.8] — 2026-11-30
 
 ### Added

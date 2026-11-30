@@ -7242,6 +7242,11 @@ class Backend:
         except Exception:
             return False
 
+    def dragon_running(self) -> bool:
+        m = self._mgrs.get("dragon"); return bool(m and getattr(m, "running", False))
+
+    # mitm_running() lives in the MITM cluster above (a duplicate here shadowed it).
+
     def mesh_running(self) -> bool:
         """A LoRa mesh stack (MeshCore OR Meshtastic) is running right now."""
         if self.lora_on():
