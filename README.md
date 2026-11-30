@@ -438,7 +438,9 @@ the planned channels. Nothing is sent. Without **W** nothing is captured either.
   system file is changed, and the game never unloads it. The load is refused when it would
   also give a driver to another card (unplug that one first).
 - **Channels.** The test mode tunes only standard 20 MHz channels. DFS and no-IR channels are
-  left out.
+  included: the cards only listen there, they never transmit. Without a regulatory country set
+  (region `00`), every 5 GHz channel is no-IR; the screen shows the region and how to set
+  yours (`sudo iw reg set PL`, with your own country code).
 - **Saving access points to the wardrive (W).** Press **W** before **S** to also save the
   access points the cards hear. Only their own announcements count (beacons and probe
   responses): BSSID, network name, security type, frequency and signal. Each one gets the GPS

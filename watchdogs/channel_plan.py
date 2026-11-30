@@ -218,9 +218,11 @@ def split_plan(cards, band=BAND_BOTH, dwell_ms=DEFAULT_DWELL_MS, pins=None):
 
 
 # --------------------------------------------------------------------------- #
-# M2: the channels a card may actually be TUNED to in this release. Stricter than
-# the preview: only standard 20 MHz Wi-Fi channels, nothing marked DFS, no-IR or
-# disabled, integer MHz in the 2.4 / 5 GHz Wi-Fi ranges.
+# M2: the channels a card may actually be TUNED to in this release: standard 20 MHz
+# Wi-Fi channels, not disabled, integer MHz in the 2.4 / 5 GHz Wi-Fi ranges. DFS and
+# no-IR channels ARE tunable: the monitor only listens (it never transmits) and the
+# kernel allows a monitor on them. Without this every 5 GHz channel is out under the
+# world regulatory domain "00" (all no-IR) and depends on which card set the country.
 # --------------------------------------------------------------------------- #
 def tunable(ch) -> bool:
     try:
@@ -228,7 +230,7 @@ def tunable(ch) -> bool:
     except (TypeError, ValueError):
         return False
     n = ch.get("number")
-    if ch.get("disabled") or ch.get("dfs") or ch.get("no_ir"):
+    if ch.get("disabled"):
         return False
     if ch.get("band") == 1:
         return n in STANDARD_24 and 2400 <= mhz <= 2500

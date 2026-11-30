@@ -291,6 +291,18 @@ def _phy_channels(phy: str) -> list:
     return out
 
 
+def reg_country() -> str:
+    """The kernel's GLOBAL regulatory country ("00" = world, "PL", ...), '' if unknown.
+    Under "00" every 5 GHz channel is no-IR (listen-only) until a country is set."""
+    for ln in _run(["iw", "reg", "get"]).splitlines():
+        m = re.match(r"\s*country\s+([0-9A-Z]{2})\s*:", ln)
+        if m:                              # the first country block is the global one
+            return m.group(1)
+        if ln.strip().startswith("phy#"):  # per-phy (self-managed) blocks come after it
+            break
+    return ""
+
+
 def _blacklisted(module: str, confdir: str = "/etc/modprobe.d") -> str:
     """The modprobe.d file that blacklists `module`, or ''."""
     for path in sorted(glob.glob(os.path.join(confdir, "*.conf"))):

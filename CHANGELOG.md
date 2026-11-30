@@ -12,6 +12,14 @@ minor versions.
 
 ---
 
+## [0.12.3] — 2026-11-30
+
+### Fixed
+
+- Multi-Card Monitor: 5 GHz can be picked on every card again, whatever card was plugged in first. The monitor now also listens on DFS and no-IR channels (it only receives, never transmits). Before, with no regulatory country set (region `00`), all 5 GHz channels were no-IR, so a card could only be pinned to 2.4 GHz until another card's driver happened to set a country.
+- Multi-Card Monitor: the screen shows the regulatory region; under `00` (world) it says how to set your own country.
+
+
 ## [0.12.2] — 2026-11-30
 
 Layout fixes for the larger text sizes, from a player's screenshots.

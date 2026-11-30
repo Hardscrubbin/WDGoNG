@@ -4487,6 +4487,19 @@ def main():
             if not mon_iw:      # say so, but still list what was found (e.g. NO DRIVER cards)
                 text(monoB, "'iw' missing: card channels cannot be read - sudo apt install iw, then [R]",
                      330, 133, 15, WARN)
+            else:               # regulatory country: under "00" 5 GHz is listen-only everywhere
+                _reg = bk.monitor_region()
+                if _reg == "00":
+                    _rgt = "REGION 00 (world): 5 GHz listen-only - set yours: sudo iw reg set PL (your country)"
+                    _rgc = WARN
+                elif _reg:
+                    _rgt = "region " + _reg; _rgc = DIM
+                else:
+                    _rgt = ""
+                if _rgt:
+                    _rgfs = 15
+                    while _rgfs > 11 and 330 + tw(monoB, _rgt, _rgfs) > W - 280: _rgfs -= 1
+                    text(monoB, clip_px(monoB, _rgt, _rgfs, W - 280 - 330), 330, 133, _rgfs, _rgc)
             # left hint slot (one at a time, by urgency)
             if bk.monitor_driver_loading():     # [D] load in progress -> re-detect when it finishes
                 text(monoB, "loading driver... then press [R]", 40, 133, 15, ICE)

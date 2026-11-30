@@ -230,6 +230,7 @@ class Backend:
         # card's mode/channel holds the WHOLE phy (in-process lease + system flock).
         self._mon = None                # watchdogs.monitor_cards.MonitorSession
         self._mon_inv = (0, [], True, False)   # (version, cards, iw_ok, reading)
+        self._mon_reg = ""                       # global regulatory country ("00" = world)
         self._mon_starting = False      # a start is being checked in the background
         self._mon_cancel = False        # STOP pressed while that check ran
         self._mon_start_err = ""        # why the last start did not happen
@@ -1737,8 +1738,8 @@ class Backend:
     # captured yet. A root supervisor process owns the cards (see
     # watchdogs/monitor_supervisor.py); every call here returns at once.
     def monitor_plan(self, cards, band, dwell_ms, pins=None) -> dict:
-        """The channel plan the test would really tune for `cards` (no DFS /
-        no-IR / disabled channels). Pure math, no side effects."""
+        """The channel plan the test would really tune for `cards` (no disabled
+        channels; DFS / no-IR are listen-only and included). Pure math, no side effects."""
         try:
             from watchdogs import channel_plan as chplan
             tuned = chplan.tune_cards(cards)
@@ -2102,6 +2103,10 @@ class Backend:
                 cards, iw = radio_detect.monitor_cards(), radio_detect.iw_available()
             except Exception:
                 cards, iw = [], False
+            try:
+                self._mon_reg = radio_detect.reg_country() if iw else ""
+            except Exception:
+                self._mon_reg = ""
             with self._mon_lock:
                 if self._mon_inv_gen == gen:          # nothing newer was published meanwhile
                     self._mon_inv_gen += 1
@@ -2112,6 +2117,10 @@ class Backend:
             threading.Thread(target=run, daemon=True, name="mon-inventory").start()
         except RuntimeError:
             self._mon_inv = self._mon_inv[:3] + (False,)   # nothing running: [R] works again
+
+    def monitor_region(self) -> str:
+        """The global regulatory country from the last card read ('' = unknown)."""
+        return self._mon_reg
 
     def monitor_inventory(self):
         """(version, cards, iw_ok, reading) - version grows with every finished read."""
@@ -2206,7 +2215,7 @@ class Backend:
         for c in sel:
             freqs = chplan.freqs_for(c, plan["per_card"].get(c["phy"], {}).get("channels", []))
             if not freqs:
-                return "%s gets no channel in this band (DFS/no-IR channels are left out)" % c["phy"]
+                return "%s gets no channel in this band" % c["phy"]
             iface = c["iface"] if c["iface"] in c.get("ifaces", []) else (c.get("ifaces") or [""])[0]
             cards.append({"phy": c["phy"], "mac": c.get("mac", ""), "iface": iface,
                           "driver": c.get("driver", ""), "usb_port": c.get("usb_port", ""),
@@ -2420,7 +2429,7 @@ class Backend:
         plan = chplan.split_plan(tuned, band=band, dwell_ms=dwell_ms, pins=pmap)
         for c in targets:
             if not chplan.freqs_for(c, plan["per_card"].get(c["phy"], {}).get("channels", [])):
-                return "%s gets no channel in this band (DFS/no-IR channels are left out)" % c["phy"]
+                return "%s gets no channel in this band" % c["phy"]
         kcount = {}
         for c in inv.values():
             k = radio_arbiter.card_key(c)

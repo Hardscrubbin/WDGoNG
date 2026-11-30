@@ -605,14 +605,15 @@ def _phy_has_monitor(info: str) -> bool:
 
 def tunable_now(info: str) -> set:
     """Integer MHz the kernel offers RIGHT NOW for a passive 20 MHz monitor: listed,
-    not disabled, no radar / no-IR / passive-scan flag, 20 MHz allowed."""
+    not disabled, 20 MHz allowed. Radar (DFS) / no-IR / passive-scan channels are
+    kept: the monitor only receives, and the kernel lets a monitor tune them."""
     ok = set()
     for ln in info.splitlines():
         m = _CHAN_RE.search(ln)
         if not m:
             continue
         rest = ((m.group(3) or "") + " " + (m.group(4) or "")).lower()
-        if any(f in rest for f in ("disabled", "radar", "no ir", "no-ir", "passive scan", "no 20mhz")):
+        if any(f in rest for f in ("disabled", "no 20mhz")):
             continue
         try:
             ok.add(int(round(float(m.group(1)))))
