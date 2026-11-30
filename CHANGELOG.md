@@ -12,6 +12,13 @@ minor versions.
 
 ---
 
+## [0.12.5] — 2026-11-30
+
+### Fixed
+
+- Multi-Card Monitor: a card still managed by NetworkManager can be taken on systems whose udev gives network devices no `ID_PATH` (seen on Parrot OS). The start was refused with "NetworkManager's wlanX is another device". The card is now also proven by NetworkManager's device UDI, which must equal the interface's own sysfs path.
+
+
 ## [0.12.4] — 2026-11-30
 
 ### Added

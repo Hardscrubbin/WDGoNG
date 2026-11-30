@@ -275,7 +275,7 @@ class Sys:
 
     def nm_props(self, path: str, dest: str) -> dict:
         out = {}
-        for prop in ("Interface", "Path", "Managed", "Autoconnect"):
+        for prop in ("Interface", "Path", "Udi", "Managed", "Autoconnect"):
             rc, o, err = self.run(["busctl", "--json=short", "get-property", dest,
                                    path, "org.freedesktop.NetworkManager.Device", prop])
             if rc != 0:
@@ -952,8 +952,10 @@ def id_path(s: Sys, iface: str) -> str:
 
 def nm_target(s: Sys, phy: str, iface: str, ifindex: int, uif: str):
     """(bus name, object) of exactly THIS card's interface in the running
-    NetworkManager, or None when none runs. Looked up by name, then proven by its
-    USB path; another device under our name is refused."""
+    NetworkManager, or None when none runs. Looked up by name, then proven to be
+    this kernel device: NM's Udi equals the interface's own sysfs path, or (where
+    udev gives one) NM's Path equals udev's ID_PATH and ends with the card's USB
+    port + interface. Another device under our name is refused."""
     if ident(s, phy, iface, ifindex) != "same":
         raise StepError("%s changed under us (re-plugged?)" % iface)
     uif = uif or usb_if(s, iface)             # a version-3 journal did not record usb_if
@@ -968,8 +970,14 @@ def nm_target(s: Sys, phy: str, iface: str, ifindex: int, uif: str):
     except OSError as e:
         raise StepError(str(e.strerror or e))
     want = id_path(s, iface)
-    if pr.get("Interface") != iface or not want or pr.get("Path") != want \
-            or not uif or not want.endswith(":" + uif):
+    # Some systems (seen on Parrot OS) give network devices no udev ID_PATH while
+    # NM still reports its Udi = the device's sysfs path, which names the exact
+    # kernel device (USB port chain included) - an even stricter proof.
+    sysdev = s.realpath("/sys/class/net/%s" % iface)
+    udi_ok = (bool(sysdev) and pr.get("Udi") == sysdev and sysdev.endswith("/net/" + iface)
+              and bool(uif) and ("-" + uif + "/net/") in sysdev)
+    path_ok = bool(want) and pr.get("Path") == want and bool(uif) and want.endswith(":" + uif)
+    if pr.get("Interface") != iface or not (udi_ok or path_ok):
         raise StepError("NetworkManager's %s is another device - not touched" % iface)
     if ident(s, phy, iface, ifindex) != "same":      # still ours after the D-Bus round trip
         raise StepError("%s changed under us (re-plugged?)" % iface)
