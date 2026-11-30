@@ -12,6 +12,13 @@ minor versions.
 
 ---
 
+## [0.12.10] — 2026-11-30
+
+### Added
+
+- Menu: SYSTEM > USB shows a green **ON** when the AIO USB power rail is on, like GPS / LoRa / SDR. The rail state is read in the background (at most every 5 s, only while the row is on screen) and updated at once when you switch it.
+
+
 ## [0.12.9] — 2026-11-30
 
 ### Added

@@ -5847,6 +5847,7 @@ class Backend:
                     return
                 new = not cur
                 aio.toggle("usb", new)
+                self._usb_rail = new; self._usb_rail_ts = time.time()   # menu badge at once
                 self._term("[USB] " + ("on" if new else "off"), "ok")
             else:
                 self._term("[USB] AIO v2 not available", "warn")
@@ -7269,6 +7270,28 @@ class Backend:
                     self._lora_rail = v
             threading.Thread(target=read, daemon=True, name="lora-rail").start()
         return bool(getattr(self, "_lora_rail", False))
+
+    def usb_rail(self) -> bool:
+        """True when the AIO USB power rail is on (menu ON badge). Several paths
+        switch it (flash, XIAO power cycle, quit restore), so the cached value is
+        re-read in the background at most every 5 s, only while something asks
+        for it (the SYSTEM menu row) - never a GPIO read on the render thread."""
+        now = time.time()
+        if (now - getattr(self, "_usb_rail_ts", 0.0) > 5.0
+                and not getattr(self, "_usb_rail_reading", False)):
+            self._usb_rail_reading = True
+            self._usb_rail_ts = now
+            def read():
+                try:
+                    aio = self._mgr("aio")
+                    v = (aio.get_status() or {}).get("usb") if (aio and aio.is_installed()) else None
+                    self._usb_rail = v is True
+                except Exception:
+                    pass
+                finally:
+                    self._usb_rail_reading = False
+            threading.Thread(target=read, daemon=True, name="usb-rail").start()
+        return bool(getattr(self, "_usb_rail", False))
 
     def sdr_enabled(self) -> bool:
         """True when the AIO SDR power rail is on (RTL dongle powered) — mirrors the

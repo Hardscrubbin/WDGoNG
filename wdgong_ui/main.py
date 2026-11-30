@@ -1436,6 +1436,7 @@ def main():
         "_gps_toggle":    lambda: bk.gps_on,
         "_lora_toggle":   lambda: bk.lora_rail(),
         "_sdr_toggle":    lambda: bk.sdr_enabled(),
+        "_usb_toggle":    lambda: bk.usb_rail(),
         "_multicard_mon": lambda: bk.monitor_active(),
     }
 
