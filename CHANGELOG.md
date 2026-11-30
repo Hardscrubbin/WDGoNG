@@ -12,6 +12,13 @@ minor versions.
 
 ---
 
+## [0.12.8] — 2026-11-30
+
+### Added
+
+- ADS-B (and the other SDR modes) show that they are running: the menu item is lit with a green **ON**, like in the old version, and the bottom status bar shows a pulsing **ADS-B ON** badge with the live aircraft count (with a position / all heard). The status bar no longer shows the meaningless `/0` after the ADS-B count.
+
+
 ## [0.12.7] — 2026-11-30
 
 ### Changed

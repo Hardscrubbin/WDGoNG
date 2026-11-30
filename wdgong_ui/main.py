@@ -1412,6 +1412,15 @@ def main():
         TARGET differs from the running test (-> offer a card switch)."""
         return bk.monitor_set_key(sorted(mon_pick), _mon_pin_bands())
 
+    _SDR_ITEM_MODE = {"_sdr_adsb": "adsb", "_sdr_433": "433", "_sdr_emergency": "emergency",
+                      "_sdr_keyhunt": "keyhunt", "_sdr_grab433": "grab433"}
+
+    def _host_item_on(key):
+        """A host-side menu item that runs in the background (an SDR mode) is ON -
+        these are not in running_keys, so the menu reads the live SDR state."""
+        _want = _SDR_ITEM_MODE.get(key)
+        return bool(_want) and bk.sdr_on() and _want in bk.sdr_mode().split("+")
+
     def _mon_pin_nums(c, mode):
         """Tunable channel numbers of card `c` in band `mode` ("2.4" / "5"); [] otherwise."""
         key = {"2.4": "band24", "5": "band5"}.get(mode)
@@ -3241,7 +3250,7 @@ def main():
                 it = items[i]
                 k, label, icmd, iskey = it[0], it[1], it[2], it[3]
                 on = i == sel; rowy = iy + (i - first) * rowh
-                run = iskey in running_keys
+                run = iskey in running_keys or _host_item_on(iskey)
                 if on:
                     draw_rectangle(ix, rowy - 3, mw - ix - 300, rowh - 2, C(tcol.r, tcol.g, tcol.b, 36))
                     draw_rectangle(ix, rowy - 3, 3, rowh - 2, tcol)
@@ -3251,8 +3260,10 @@ def main():
                 text(monoB, k, ix + 8 + (30 - tw(monoB, k, 18)) / 2, rowy + 1, 18, VOID if on else HI)
                 lcol = (DANGER if tname == "ATTACK" else SUCCESS) if run else (HI if on else TXT)
                 text(mono, label, ix + 50, rowy, fsz, lcol)
-                if run:
-                    draw_circle(ix + 50 + int(tw(mono, label, fsz)) + 12, rowy + rowh // 2, 4, SUCCESS)
+                if run:                          # lit dot + "ON", like the old version's menu
+                    _ox = ix + 50 + int(tw(mono, label, fsz)) + 12
+                    draw_circle(_ox, rowy + rowh // 2, 4, SUCCESS)
+                    text(monoB, "ON", _ox + 10, rowy + 1, 15, SUCCESS)
             # scrollbar on the right of the list when it overflows the panel
             if len(items) > max_vis:
                 trk_x = mw - 306; trk_y = iy - 2; trk_h = max_vis * rowh
@@ -3491,12 +3502,34 @@ def main():
         fx = _fix + tw(monoB, str(fi), 18) + 18
         # ("LoRa:IDLE" removed: it was a static label (always "IDLE") duplicating the
         # live LoRa state already shown by the header chip.)
-        pre = "HS:%d PWD:%d PWN:%d  ADS-B:%d/0" % (hs, pwd, pwn, adsb)
+        pre = "HS:%d PWD:%d PWN:%d" % (hs, pwd, pwn)
         text(mono, pre, fx, sy + 10, 18, DIM)
+        _sx = fx + tw(mono, pre, 18) + 18            # next status segment
+        if bk.sdr_on() and "adsb" in bk.sdr_mode():
+            # ADS-B radar running: a lit, pulsing badge with the live aircraft count
+            # (with a position / all heard) - the old version showed a dish + AC:n/m
+            _al = "ADS-B ON"
+            _act = "%d/%d AC" % (len(bk.aircraft()), bk.aircraft_total())
+            _w1 = tw(monoB, _al, 18); _w2 = tw(mono, _act, 18)
+            _bw = int(_w1 + _w2 + 44); _bh = min(int(18 * _scale_box[0]) + 8, STA - 6)
+            _apulse = 90 + int(110 * abs(math.sin(t * 2.5)))
+            # pulsing rim + dark fill, the same pill style as IDLE / @name in the HUD
+            draw_rectangle_rounded(Rectangle(int(_sx) - 6, sy + 3, _bw + 4, _bh + 2), 0.4, 8,
+                                   C(57, 255, 136, _apulse))
+            draw_rectangle_rounded(Rectangle(int(_sx) - 4, sy + 4, _bw, _bh), 0.4, 8, C(8, 22, 16, 255))
+            draw_circle(int(_sx) + 8, int(sy + 4 + _bh / 2), 4 + abs(math.sin(t * 3)), SUCCESS)
+            text(monoB, _al, _sx + 20, sy + 10, 18, SUCCESS)
+            text(mono, _act, _sx + 30 + _w1, sy + 10, 18, TXT)
+            _sx += _bw + 14
+        else:
+            _al = "ADS-B:%d" % adsb                  # aircraft logged so far (all sessions)
+            text(mono, _al, _sx, sy + 10, 18, DIM)
+            _sx += tw(mono, _al, 18) + 24
         if bk.monitor_active():   # multi-card monitor test is live (SYSTEM > Multi-Card Monitor)
-            _mx = fx + tw(mono, pre, 18) + 24
+            _mx = _sx
             text(mono, "MON:", _mx, sy + 10, 18, DIM)
             text(monoB, "TEST", _mx + tw(mono, "MON:", 18), sy + 10, 18, SUCCESS)
+            _sx = _mx + tw(mono, "MON:", 18) + tw(monoB, "TEST", 18) + 18
         gps = bk.gps_text()
         gpsx = W - 20 - tw(monoB, gps, 18)
         text(monoB, gps, gpsx, sy + 10, 18, SUCCESS if (bk.state and bk.state.gps_fix_valid) else DIM)
@@ -3516,7 +3549,7 @@ def main():
             # app version, tucked just left of the battery when the bar has room
             _vtxt = "v%s" % bk.game_version()
             _vx = bxx - 14 - tw(mono, _vtxt, 14)
-            if _vx > 340:
+            if _vx > max(340, _sx):                  # never under the ADS-B / MON segments
                 text(mono, _vtxt, _vx, sy + 12, 14, DIM)
 
         # key hints — tucked UNDER the brand + module chips (not crammed above
