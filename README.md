@@ -416,8 +416,8 @@ Hardware toggles (**GPS / LoRa / SDR / USB** power rails), **Radio (WiFi card)**
 **Backup / Restore Data**, **Session Data** (browse/delete loot sessions), **Captured Data**
 (Evil Twin / portal credential history), **Upload WPA-SEC / WiGLE**.
 
-**Multi-Card Monitor test mode (experimental).** Pick supported USB cards (MT7921AU, RTL8812AU)
-with **SPACE**, press **S** and confirm with **Y**. The game puts them into monitor mode and hops
+**Multi-Card Monitor test mode (experimental).** Pick supported USB cards (MT7921AU, RTL8812AU,
+and RT2870 / RT3070 / RT5370 sticks on the `rt2800usb` driver such as the Alfa AWUS036NH) with **SPACE**, press **S** and confirm with **Y**. The game puts them into monitor mode and hops
 the planned channels. Nothing is sent. Without **W** nothing is captured either.
 - **While it runs.** The test keeps running after **ESC** (the status bar shows `MON:TEST`).
   **S** on that screen, **S** on the map (STOP) and quitting all stop it and restore the cards.

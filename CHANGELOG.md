@@ -12,6 +12,13 @@ minor versions.
 
 ---
 
+## [0.12.4] — 2026-11-30
+
+### Added
+
+- Multi-Card Monitor: cards on the in-kernel `rt2800usb` driver (RT2870 / RT3070 / RT5370 / RT5572, for example the Alfa AWUS036NH) are supported. Before, they were listed as "candidate" and could not be picked.
+
+
 ## [0.12.3] — 2026-11-30
 
 ### Fixed

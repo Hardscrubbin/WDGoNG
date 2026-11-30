@@ -2072,7 +2072,7 @@ class Backend:
         if not card.get("usb"):
             return False, "built-in card - only USB cards are used"
         if not card.get("qualified"):
-            return False, "%s is not supported by the test yet (MT7921AU / RTL8812AU)" % (
+            return False, "%s is not supported by the test yet (MT7921AU / RTL8812AU / RT2800USB)" % (
                 card.get("model") or "this card")
         return True, ""
 

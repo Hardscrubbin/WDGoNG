@@ -200,9 +200,12 @@ _CHAN_RE = re.compile(r"\*\s*([\d.]+)\s*MHz\s*\[(\d+)\]\s*(?:\(([^)]*dBm[^)]*)\)
 # driver -> qualified profile name (others stay "candidate")
 # Supported profiles. RTL8812AU works on either driver: the out-of-tree 88XXau or
 # the in-kernel rtw88 one (what a current kernel ships; 88XXau often is not built).
+# rt2800usb = the classic in-kernel mac80211 driver of RT2870 / RT3070 / RT5370 /
+# RT5572 sticks (e.g. Alfa AWUS036NH); monitor by changing the interface type.
 _QUALIFIED = {"mt7921u": "MT7921AU",
               "88xxau": "RTL8812AU", "8812au": "RTL8812AU", "rtl88xxau": "RTL8812AU",
-              "rtw88_8812au": "RTL8812AU", "rtw_8812au": "RTL8812AU"}
+              "rtw88_8812au": "RTL8812AU", "rtw_8812au": "RTL8812AU",
+              "rt2800usb": "RT2800USB"}
 # USB id -> (model, in-kernel module that drives it), for cards plugged in with no
 # driver bound, so the screen can say why instead of not showing them at all
 _RTL8812AU_IDS = (   # Realtek reference ids + OEM boards built on the RTL8812AU
