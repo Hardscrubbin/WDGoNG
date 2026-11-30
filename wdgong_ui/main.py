@@ -3440,7 +3440,8 @@ def main():
         xbw = 150; xbx = W - 20 - xbw; xby = 32
         draw_rectangle(xbx, xby, xbw, 7, C(20, 30, 44, 255))
         draw_rectangle(xbx, xby, int(xbw * max(0.0, min(1.0, cur / span))), 7, TEAL)
-        text(mono, xp_txt + " XP", xbx - 10 - tw(mono, xp_txt + " XP", 13), xby - 3, 13, DIM)
+        # total XP left of the bar: bold and bright (was 13 px DIM - unreadable on the uConsole)
+        text(monoB, xp_txt + " XP", xbx - 10 - tw(monoB, xp_txt + " XP", 17), xby - 5, 17, ICE)
         # hacker-hat identity chip (left of the LV header)
         hname, hrgb = bk.hat_profile(); hcol = C(hrgb[0], hrgb[1], hrgb[2])
         hcx = int(hx2 - 20 - tw(mono, hname, 14))

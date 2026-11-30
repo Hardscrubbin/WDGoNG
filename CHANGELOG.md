@@ -12,6 +12,13 @@ minor versions.
 
 ---
 
+## [0.12.7] — 2026-11-30
+
+### Changed
+
+- HUD: the total XP next to the level bar (top right) is bigger, bold and bright. It was small and dim and hard to read on the uConsole screen.
+
+
 ## [0.12.6] — 2026-11-30
 
 ### Fixed
