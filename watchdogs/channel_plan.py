@@ -81,7 +81,10 @@ def _requested(cards, band):
                 if not ch.get("disabled"):
                     enabled.add(ch["number"])
         enabled |= {ch["number"] for ch in _card_usable(c, band)}   # cards without a full list
-    return sorted((want | enabled) - (listed - enabled))
+    # only standard 20 MHz primaries count: some drivers (rt2800usb) also list
+    # 40 MHz centre numbers (38, 46, ... 151, 159) and Japan's channel 14 - no
+    # card is ever tuned to those, so they would only lower the coverage
+    return sorted(((want | enabled) - (listed - enabled)) & want)
 
 
 MAX_PIN_GROUP = 4                       # cards pinned to the SAME band at most

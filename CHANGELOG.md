@@ -12,6 +12,13 @@ minor versions.
 
 ---
 
+## [0.12.6] — 2026-11-30
+
+### Fixed
+
+- Multi-Card Monitor: coverage counts only the standard 20 MHz channels. Some drivers (rt2800usb, e.g. Alfa AWUS051NH) also list 40 MHz centre numbers (38, 46, ... 151, 159) and Japan's channel 14; no card is tuned to those, so they showed as NOT COVERED and pulled the coverage down (76 % instead of ~100 %).
+
+
 ## [0.12.5] — 2026-11-30
 
 ### Fixed

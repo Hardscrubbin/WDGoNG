@@ -4739,11 +4739,14 @@ def main():
                 # channel usable/DFS/disabled tally for the chosen band (unique numbers),
                 # over the picked cards when any are picked (matches the plan above)
                 _uniq = {}                                 # channel -> merged flags (order-independent)
+                _std_nums = set(chplan.STANDARD_24) | set(chplan.STANDARD_5)
                 for c in _plan_cards:
                     if c.get("excluded"):                  # e.g. the card carrying internet
                         continue
                     for ch in c["channels"]:
                         _mb = ch["band"]
+                        if ch["number"] not in _std_nums:      # 40 MHz centres, ch 14: never tuned
+                            continue
                         if ((mon_band == chplan.BAND_24 and _mb == 1)
                                 or (mon_band == chplan.BAND_5 and _mb == 2)
                                 or (mon_band == chplan.BAND_BOTH and _mb in (1, 2))):
