@@ -4643,7 +4643,7 @@ def main():
                         if _cur:
                             _clines.append(_cur)
                     _cy0 = 212; _clh = line_h(_cfs)
-                    _cbot = H - 262                    # keep clear of the OUTPUT label
+                    _cbot = H - 272                    # keep clear of the OUTPUT label
                     _cvis = max(1, (_cbot - _cy0) // _clh)
                     comp_scroll = max(0, min(comp_scroll, max(0, len(_clines) - _cvis)))
                     _hdr = "CHANGELOG  (%d new)" % len(_clog)
@@ -4662,15 +4662,18 @@ def main():
                     if on: draw_rectangle(24, ry - 4, 420, 28, C(tcol.r, tcol.g, tcol.b, 40)); draw_rectangle(24, ry - 4, 3, 28, tcol)
                     text(monoB, mr, 40, ry, 18, HI if on else TXT)
             # log panel (bottom) — line step + count derive from the scaled line height
+            # (only when there is output: an empty panel with a dim "OUTPUT" label
+            # read like an error; label and lines were too small to read)
             ly0 = H - 230
-            _llh = line_h(15, 3)
-            _lcount = max(3, (H - 40 - ly0) // _llh)
+            _llh = line_h(17, 3)
+            _lcount = max(3, (H - 44 - ly0) // _llh)
             log = log[-_lcount:]
-            draw_line(24, ly0 - 8, W - 24, ly0 - 8, EDGE)
-            text(mono, "OUTPUT", 24, ly0 - 26, 13, GHOST)
-            for i, m in enumerate(log):
-                text(mono, clip_px(mono, str(m), 15, W - 48), 24, ly0 + i * _llh, 15, TXT)
-            text(mono, "[UP/DOWN] select   [ENTER] run   [ESC] close", 24, H - 30, 14, GHOST)
+            if log:
+                draw_line(24, ly0 - 10, W - 24, ly0 - 10, EDGE)
+                text(monoB, "OUTPUT", 24, ly0 - 34, 17, tcol)
+                for i, m in enumerate(log):
+                    text(mono, clip_px(mono, str(m), 17, W - 48), 24, ly0 + i * _llh, 17, TXT)
+            text(mono, "[UP/DOWN] select   [ENTER] run   [ESC] close", 24, H - 32, 16, DIM)
 
         # FLASH ESP32 board picker
         if flash_screen:

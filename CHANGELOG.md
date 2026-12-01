@@ -12,6 +12,13 @@ minor versions.
 
 ---
 
+## [0.12.12] — 2026-12-01
+
+### Changed
+
+- Update Game (and the other companion screens): the OUTPUT panel only appears when there is output, with a bigger, coloured header and bigger lines. An empty panel with a tiny dim "OUTPUT" label was hard to read and looked like an error.
+
+
 ## [0.12.11] — 2026-12-01
 
 ### Fixed
