@@ -342,9 +342,63 @@ def _detect_crisis():
 
 def main():
     shot = os.environ.get("WDGO_SHOT")
-    set_config_flags(FLAG_VSYNC_HINT)
+    set_config_flags(FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE)
     init_window(W, H, "WatchDogsGo")
+    set_window_min_size(640, 360)
+    if os.environ.get("WDGO_WINDOW"):            # testing: e.g. WDGO_WINDOW=1280x680
+        try:
+            _ww, _wh = (int(v) for v in os.environ["WDGO_WINDOW"].lower().split("x"))
+            set_window_size(_ww, _wh)
+        except ValueError:
+            pass
     set_target_fps(60)
+
+    # ---- fit-to-window presentation ------------------------------------------
+    # The game always renders at W x H. On the uConsole the compositor gives the
+    # window exactly W x H and nothing changes. On a desktop with a panel (e.g.
+    # Parrot / MATE) a 1280x720 window on a 1280x720 screen runs off the bottom,
+    # hiding the chat input and status lines: there the window is made resizable,
+    # maximized into the free area, and every frame is drawn into an off-screen
+    # W x H frame that is scaled into the window, letterboxed.
+    _present = [None]
+
+    def frame_begin():
+        sw, sh = get_screen_width(), get_screen_height()
+        if (sw, sh) == (W, H) or sw <= 0 or sh <= 0:
+            begin_drawing(); return False
+        if _present[0] is None:
+            _present[0] = load_render_texture(W, H)
+            set_texture_filter(_present[0].texture, TEXTURE_FILTER_BILINEAR)
+        begin_texture_mode(_present[0]); return True
+
+    def frame_end(scaled):
+        if scaled:
+            end_texture_mode()
+            sw, sh = get_screen_width(), get_screen_height()
+            k = min(sw / W, sh / H); dw, dh = W * k, H * k
+            begin_drawing(); clear_background(BLACK)
+            draw_texture_pro(_present[0].texture, Rectangle(0, 0, float(W), float(-H)),
+                             Rectangle((sw - dw) / 2, (sh - dh) / 2, dw, dh), Vector2(0, 0), 0, WHITE)
+        end_drawing()
+
+    _fit = {"done": False, "t0": get_time()}
+
+    def autofit():
+        """Once, ~1.5 s after start: if the window runs past the monitor (desktop
+        panel / title bar), maximize it so the WM fits it into the free area.
+        Wayland gives no window position (stays 0,0) -> nothing happens there."""
+        if _fit["done"] or get_time() - _fit["t0"] < 1.5:
+            return
+        _fit["done"] = True
+        if os.environ.get("WDGO_NO_AUTOFIT") or is_window_fullscreen():
+            return
+        try:
+            mon = get_current_monitor()
+            pos = get_window_position()
+            if pos.y + H > get_monitor_height(mon) or pos.x + W > get_monitor_width(mon):
+                maximize_window()
+        except Exception:
+            pass
     hide_cursor()            # keyboard-driven game; no mouse pointer on screen
     set_exit_key(KEY_NULL)   # ESC must not auto-close the window; we show a Y/N modal
     # NOTE: fullscreen is left to the compositor (labwc) — see the main loop. In-game
@@ -390,7 +444,7 @@ def main():
         _ez = min(1.0, _pf0 / 22.0); _ez = 1 - (1 - _ez) ** 3   # gentle scale-in
         _pd = int(320 * (0.90 + 0.10 * _ez))
         _dots = "." * (1 + (_pf0 // 12) % 3)                    # . .. ... cycling
-        begin_drawing()
+        _scaled = frame_begin()
         clear_background(C(0, 0, 0, 255))
         draw_rectangle_gradient_v(0, 0, W, H, C(10, 17, 25, 255), C(4, 7, 11, 255))
         begin_blend_mode(BLEND_ADDITIVE)                       # soft cyan/magenta glow
@@ -405,7 +459,7 @@ def main():
                   C(53, 230, 255, int(120 + 60 * _pulse)))
         draw_text_ex(_pf, "INITIALIZING" + _dots,
                      Vector2(_pcx - _plw / 2, _ply + _pd / 2 + 12), 46, 3, C(234, 255, 251, 255))
-        end_drawing()
+        frame_end(_scaled)
         _pf0 += 1
     if _plogo is not None: unload_texture(_plogo)
     if os.path.isfile(_pfp): unload_font(_pf)
@@ -1208,7 +1262,7 @@ def main():
                 draw_line_ex(Vector2(ox, oy), Vector2(ox, oy + sy * 36), 2, C(53, 230, 255, 140))
             end_texture_mode()
 
-            begin_drawing()
+            _scaled = frame_begin()
             clear_background(BLACK)
             draw_texture_rec(target.texture, Rectangle(0, 0, float(W), float(-H)), Vector2(0, 0), WHITE)
             begin_blend_mode(BLEND_ADDITIVE)
@@ -1220,7 +1274,7 @@ def main():
             draw_rectangle_gradient_v(0, H - 90, W, 90, C(0, 0, 0, 0), C(0, 0, 0, 150))
             draw_rectangle_gradient_h(0, 0, 120, H, C(0, 0, 0, 130), C(0, 0, 0, 0))
             draw_rectangle_gradient_h(W - 120, 0, 120, H, C(0, 0, 0, 0), C(0, 0, 0, 130))
-            end_drawing()
+            frame_end(_scaled)
             sf += 1
             if splashshot and sf > int(os.environ.get("WDGO_SPLASHFRAME", "120")):
                 take_screenshot(splashshot); break
@@ -1480,6 +1534,7 @@ def main():
             print("[FSDBG] bl=%s fs=%s w=%d h=%d" % (
                 is_window_state(FLAG_BORDERLESS_WINDOWED_MODE), is_window_fullscreen(),
                 get_screen_width(), get_screen_height()), flush=True)
+        autofit()
         bk.poll()
         _cue = bk.consume_notify()        # play a notification sound (e.g. MeshCore msg)
         if _cue and not bk.is_muted():
@@ -5908,7 +5963,7 @@ def main():
         end_texture_mode()
 
         # ---------- composite: texture + glitch + scanlines + vignette ----------
-        begin_drawing()
+        _scaled = frame_begin()
         clear_background(BLACK)
         src = Rectangle(0, 0, float(W), float(-H))
         draw_texture_rec(target.texture, src, Vector2(0, 0), WHITE)
@@ -5944,7 +5999,7 @@ def main():
                 _draw_hunt_panel(True)
             elif "grab433" in _hm:
                 _draw_grab_panel(True)
-        end_drawing()
+        frame_end(_scaled)
 
         frame += 1
         if shot and frame > 110:

@@ -12,6 +12,13 @@ minor versions.
 
 ---
 
+## [0.12.11] — 2026-12-01
+
+### Fixed
+
+- The game always fits its window. On a desktop with a panel (e.g. Parrot OS / MATE) the 1280x720 window ran past the bottom of the screen, so the chat input in Mesh Messaging and the bottom status lines were hidden (typed text only showed up after ENTER). The window is now resizable, is maximized into the free screen area when it does not fit, and the whole frame is scaled into it, letterboxed. On the uConsole (exactly 1280x720) nothing changes. `WDGO_NO_AUTOFIT=1` turns the automatic maximize off.
+
+
 ## [0.12.10] — 2026-11-30
 
 ### Added
