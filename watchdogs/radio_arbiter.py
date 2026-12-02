@@ -73,6 +73,21 @@ def _iface_type(iface: str) -> str:
     return m.group(1).lower() if m else ""
 
 
+def _read_small_json(path, dir_fd=None, limit=65536):
+    """A small REGULAR file's JSON - never through a link, never blocking on a
+    FIFO / device, never more than `limit` bytes. FileNotFoundError when it is
+    missing, ValueError when it is not a small regular JSON file."""
+    import stat as _st
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not _st.S_ISREG(st.st_mode) or st.st_size > limit:
+            raise ValueError("not a small regular file")
+        return json.loads(os.read(fd, limit + 1).decode("utf-8", "replace"))
+    finally:
+        os.close(fd)
+
+
 def _path() -> str:
     base = os.environ.get("WDGO_APP_DIR") or os.path.expanduser("~")
     return os.path.join(base, ".wdgo", "radio.json")
@@ -103,8 +118,9 @@ class RadioArbiter:
     # then tmp + fsync + os.replace. flush() waits (bounded) for the latest change.
     def _load(self):
         try:
-            with open(_path(), encoding="utf-8") as f:
-                saved = json.load(f)
+            saved = _read_small_json(_path())
+            if not isinstance(saved, dict):
+                return
             for c in CAPS:
                 v = saved.get(c)
                 if v in CHOICES:
@@ -147,9 +163,7 @@ class RadioArbiter:
                 try:
                     fcntl.flock(lfd, fcntl.LOCK_EX)
                     try:
-                        rfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
-                        with os.fdopen(rfd, encoding="utf-8") as f:
-                            disk = json.load(f)
+                        disk = _read_small_json(name, dir_fd=dfd)
                         if not isinstance(disk, dict):
                             disk = {}
                     except FileNotFoundError:

@@ -17,7 +17,12 @@ fail=0
 while IFS= read -r f; do
     [ -z "$f" ] && continue
     case "$f" in
-        secrets.conf|*/secrets.conf|*.key|fleet.key|*/fleet.key|prox.txt|*/prox.txt|\
+        secrets.conf.example|*/secrets.conf.example) ;;          # the public template
+        secrets.conf|*/secrets.conf|secrets.conf.*|*/secrets.conf.*|secrets.conf~|*/secrets.conf~|\
+        *.key|*.key.*|*.key~|fleet.key|*/fleet.key|prox.txt|*/prox.txt|prox_keys.json|*/prox_keys.json|\
+        .watchdogs_meshcore_key|*/.watchdogs_meshcore_key|.watchdogs_meshcore.json|*/.watchdogs_meshcore.json|\
+        .janos_meshcore*|*/.janos_meshcore*|.watchdogs_reticulum/*|*/.watchdogs_reticulum/*|\
+        wpasec_cracked.json|*/wpasec_cracked.json|*.potfile|.env|.env.*|*/.env|*/.env.*|\
         .wdgo/*|*/.wdgo/*|*.secret-patterns.local)
             echo "BLOCKED file: $f  (secret file — keep it gitignored)"; fail=1 ;;
     esac

@@ -25,10 +25,10 @@ ClockworkPi CM5 UART controller):
              half `btmgmt name` could never send, without which the badge hears
              us but never marks us MUTUAL.
 
-TWO FINDINGS THIS FILE IS BUILT AROUND (see docs/proximity-notes.md):
+TWO FINDINGS THIS FILE IS BUILT AROUND:
 
-  1. D-Bus org.bluez.LEAdvertisement1 (the task's second suggested route) is the
-     dead end it predicted: RegisterAdvertisement returned org.bluez.Error.Failed
+  1. D-Bus org.bluez.LEAdvertisement1 is a dead end on this controller:
+     RegisterAdvertisement returned org.bluez.Error.Failed
      and, even alone, never put anything on air. btmgmt add-adv works.
 
   2. This controller CANNOT advertise and scan at once: `add-adv` fails with

@@ -29,7 +29,7 @@ import binascii
 #
 # Every one of these wants checking against a real pair of badges. The values
 # here are a starting point taken from the published RSSI bands, not measured
-# ones -- see docs/proximity-notes.md for what has to be calibrated and how.
+# ones -- calibrate the distance bands against a real pair of devices.
 # ───────────────────────────────────────────────────────────────────────────
 
 MEDIAN_N = 5             # samples in the outlier-killing median window

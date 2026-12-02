@@ -81,8 +81,7 @@ class Sensor433:
 # sub-bands: fire/EMS/police analog FM VHF + police/EMS TETRA. A "vehicle"
 # channel firing = a signal jumping above its OWN rolling baseline (a keyup);
 # the TETRA downlink is kept as a passive "network present" reference (base
-# carrier is always on). Verified live on-device: strong TETRA @~392 MHz,
-# fire @~148.63. Analog VHF plans sourced from public PL frequency tables:
+# carrier is always on). Analog VHF plans sourced from public PL frequency tables:
 #   fire PSP/OSP 148.66-149.34 | EMS/karetki 168.53-169.15 | police 172.575 +
 #   national 172.9/173.0 | municipal (SM) ~147.825 (region-dependent) (147.74-148.95 range).
 # NOTE: the SM/analog-police plans may be dated -- calibrate against live logs.
@@ -101,8 +100,8 @@ EMERGENCY_BANDS = [
 # Fixed non-vehicle carriers to notch out (freq_hz, tolerance_hz). These sit on a
 # single frequency and key repeatedly for the WHOLE session (paging/telemetry/
 # base link) — a real passing vehicle is a brief one-off, not a persistent tone.
-# Confirmed over a testing: every false alert was one of
-# these two. Excluded from peak AND floor, so real signals elsewhere still fire.
+# Site-specific defaults: fixed carriers differ by area, adjust this list for yours.
+# Excluded from peak AND floor, so real signals elsewhere still fire.
 EMERGENCY_NOTCH = [
     (169_104_000, 30_000),   # EMS-band fixed carrier (not an ambulance)
     (172_655_000, 30_000),   # POL-band fixed carrier (not a police car)
@@ -125,10 +124,9 @@ KEY_HUNT_GAIN = "40"
 KEY_HUNT_INTEG = "0.08"     # short integration -> fast revisit for a moving hunt
 KEY_HUNT_THR = 18.0         # dB over the bin's OWN background to call a fob burst
 KEY_HUNT_HOT_SPAN = 25.0    # dB above the threshold mapped onto the 0..1 "hot" scale
-# Calibrated with test remotes, from 1 m and 5-10 m:
-#   a car key fob:  somewhere in the ~434 MHz car-remote band, strong at 5-10 m
-#   another nearby fob:  elsewhere in the same band, strong at 5-10 m
-# At 1 m a remote overloads the receiver and the whole band rises. Other ISM-band
+# Tuned with test remotes at 1 m and 5-10 m: a fob is strong at 5-10 m anywhere in
+# the ~434 MHz car-remote band; at 1 m it overloads the receiver and the whole band
+# rises. Other ISM-band
 # carriers and sensors usually sit nearby - hence a per-bin background and a narrow
 # target window instead of "strongest bin over the median floor".
 KEY_HUNT_TARGET = 434_400_000      # default: centre of the EU car-fob band (learn yours with [L])
@@ -450,8 +448,8 @@ class SDRManager:
         if not pts:
             return None
         # Reject the RTL-SDR DC spike / centre spur (a fixed strong bin near the
-        # tuning centre that otherwise dominates the peak on every sweep -> the
-        # 382.086 MHz false alerts, and masks real vehicle signals) and the noisy
+        # tuning centre that otherwise dominates the peak on every sweep -> false
+        # alerts at the centre, and masks real vehicle signals) and the noisy
         # band edges. Verified: real service carriers sit >130 kHz off-centre,
         # the DC spur ~86 kHz, so a 110 kHz centre guard separates them cleanly.
         center = (lo + hi) / 2.0

@@ -6117,8 +6117,8 @@ class Backend:
             return "?"
 
     def _git(self, *args) -> list:
-        """A git argv for the game repo. The UI runs as root (sudo) but root has no
-        GitHub credentials for the private repo, so drop to the login user who does."""
+        """A git argv for the game repo. The UI runs as root (sudo); git runs as the
+        login user who owns the checkout and its git credentials, never as root."""
         base = ["git", "-C", self._app_dir, *args]
         try:
             if os.geteuid() == 0 and os.environ.get("SUDO_USER"):

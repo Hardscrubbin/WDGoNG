@@ -14,6 +14,7 @@ import json
 import math
 import os
 import random
+import stat
 import sys
 import time
 from pyray import *
@@ -36,13 +37,22 @@ def _ui_prefs_path():
 
 
 def load_ui_prefs():
+    # the game runs as root and reads the player's folder: never through a link,
+    # never block on a FIFO / device, never more than a small file
     try:
-        fd = os.open(_ui_prefs_path(), os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd) as f:
-            d = json.load(f)
+        fd = os.open(_ui_prefs_path(), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+            return {}
+        d = json.loads(os.read(fd, 65537).decode("utf-8", "replace"))
         return d if isinstance(d, dict) else {}
     except Exception:
         return {}
+    finally:
+        os.close(fd)
 
 
 def save_text_size(name):
@@ -79,7 +89,7 @@ def save_text_size(name):
 def initial_text_size():
     """Stored step name, defaulting to LARGE for new AND existing players."""
     name = load_ui_prefs().get("text_size")
-    return name if name in _TEXT_SIZE_MAP else DEFAULT_TEXT_SIZE
+    return name if isinstance(name, str) and name in _TEXT_SIZE_MAP else DEFAULT_TEXT_SIZE
 _ROOT = os.path.dirname(HERE)          # repo root, so the `watchdogs` package imports
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)

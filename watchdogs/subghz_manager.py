@@ -345,8 +345,8 @@ class SubGhzManager:
         self.send(f"subghz_scanner rssi={rssi} fast")
 
     def cmd_freq(self, freq):
-        """Tune the CC1101 before RX (a remote 30 kHz off the default 433.92
-        decodes wrong, e.g. the real 433.89 signal read as garbage on 433.92)."""
+        """Tune the CC1101 before RX (a remote ~30 kHz off the default 433.92
+        decodes wrong when the receiver stays on 433.92)."""
         self.send(f"subghz_freq {float(freq):.2f}")
 
     def cmd_rx(self, raw=False, rssi=-80):

@@ -7,6 +7,13 @@
 
 set -euo pipefail
 
+# Often run as root (sudo, or the launcher's dependency self-heal): take system
+# tools (useradd, getent, apt, ...) from the system directories only - never from
+# a user-writable directory early in an inherited $PATH. Same list as sudo's secure_path.
+if [ "$(id -u)" -eq 0 ]; then
+    export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
@@ -58,8 +65,11 @@ echo "[1/8] Checking Python..."
 if command -v python3 &>/dev/null; then
     PY_VER=$(python3 --version 2>&1)
     ok "Found $PY_VER"
+    if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+        warn "Python 3.11+ recommended: on older versions the Multi-Card AP receive and the Extras hub refresh do not work"
+    fi
 else
-    fail "python3 not found! Install Python 3.10+ (e.g. apt install python3)"
+    fail "python3 not found! Install Python 3.11+ (e.g. apt install python3)"
     exit 1
 fi
 

@@ -81,3 +81,22 @@ group_creds
 prox.txt
 prox_known.json
 /.secrets.conf.*.tmp
+# --- Keys / identities / private data the game writes at run time (audit 0.12.13) ---
+# MeshCore private key + channel keys (also the older JanOS names)
+.watchdogs_meshcore_key
+.watchdogs_meshcore.json
+.janos_meshcore
+.janos_meshcore_key
+.janos_meshcore.json
+# Reticulum identity and storage
+.watchdogs_reticulum/
+# proximity keys / team roster, WPA-sec cracked results
+prox_keys.json
+wpasec_cracked.json
+# editor / manual copies of secrets and keys
+secrets.conf~
+*.key~
+*.key.old
+*.key.orig
+*~
+*.swp

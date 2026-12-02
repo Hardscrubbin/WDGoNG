@@ -10,6 +10,7 @@ Uses ``pinctrl set/get`` directly for instant GPIO toggling.
 """
 
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -30,6 +31,16 @@ GPIO_MAP = {
 }
 
 
+# the game may run as root: pinctrl from the system directories only, never a
+# bare name that a user-writable directory early in $PATH could supply
+_SYS_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+
+
+def _pinctrl() -> str:
+    return next((d + "/pinctrl" for d in ("/usr/bin", "/usr/sbin", "/bin", "/sbin")
+                 if os.access(d + "/pinctrl", os.X_OK)), "/usr/bin/pinctrl")
+
+
 _LEVEL_RE = re.compile(r"\|\s*(hi|lo)\b")
 _LEVEL_FALLBACK_RE = re.compile(r"\b(hi|lo)\b")
 
@@ -39,7 +50,8 @@ def _pinctrl_set(pin: int, high: bool) -> bool:
     state = "dh" if high else "dl"
     try:
         result = subprocess.run(
-            ["pinctrl", "set", str(pin), "op", state],
+            [_pinctrl(), "set", str(pin), "op", state],
+            env=_SYS_ENV,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -61,7 +73,8 @@ def _pinctrl_get(pin: int) -> Optional[bool]:
     """
     try:
         result = subprocess.run(
-            ["pinctrl", "get", str(pin)],
+            [_pinctrl(), "get", str(pin)],
+            env=_SYS_ENV,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

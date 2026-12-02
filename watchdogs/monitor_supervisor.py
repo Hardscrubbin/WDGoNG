@@ -151,16 +151,27 @@ class Sys:
         return os.path.realpath(path) if os.path.exists(path) else ""
 
     def proc_cmdlines(self) -> list:
-        """[(pid, [argv...])] of every process."""
+        """[(pid, [argv...])] of every process. Raises ReadError when that cannot be
+        decided (no /proc listing, an unreadable or over-long command line) - the
+        caller then counts the card as in use (fail closed)."""
         out = []
-        for d in self.listdir("/proc"):
+        try:
+            pids = sorted(os.listdir("/proc"))
+        except OSError as e:
+            raise ReadError("cannot list processes (%s)" % (e.strerror or e))
+        for d in pids:
             if not d.isdigit():
                 continue
             try:
                 with open("/proc/%s/cmdline" % d, "rb") as f:
-                    raw = f.read(65536).decode("utf-8", "replace")
-            except OSError:
-                continue
+                    raw = f.read(4 << 20)
+            except (FileNotFoundError, ProcessLookupError):
+                continue                         # it ended meanwhile: nothing to decide
+            except OSError as e:
+                raise ReadError("cannot read process %s (%s)" % (d, e.strerror or e))
+            if len(raw) >= 4 << 20:
+                raise ReadError("process %s has a command line too long to check" % d)
+            raw = raw.decode("utf-8", "replace")
             if raw:
                 out.append((int(d), [a for a in raw.split("\0") if a]))
         return out
@@ -573,7 +584,7 @@ def _daemon_on(s: Sys, iface: str) -> str:
             conf = (s.read_conf(a) if a and os.path.isabs(a) and s.proc_uid(pid) == 0 else None)
             if conf is None:
                 return "%s (config %s not readable)" % (prog, os.path.basename(a))
-            if re.search(r"^\s*(interface|bridge)\s*=\s*%s\s*$" % re.escape(iface), conf, re.M):
+            if re.search(r"^\s*(interface|bridge|bss)\s*=\s*%s\s*$" % re.escape(iface), conf, re.M):
                 return prog
     return ""
 

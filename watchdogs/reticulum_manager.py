@@ -1,10 +1,9 @@
 """WDGWars Reticulum/LXMF chat manager.
 
 Background client that talks to the WDGWars #general channel over Reticulum,
-using LXMF as the message layer. Phase 1 reaches the hub over TCP only — the
-wdgwars node has no LoRa radio, so the route to the hub exists solely over IP
-(see the project plan). A LoRa interface can be added later as a
-second RNS interface without touching this class.
+using LXMF as the message layer. The community hub is reached over TCP/IP;
+a LoRa interface can be added later as a second RNS interface without
+touching this class.
 
 Mirrors the LoRaManager pattern: a daemon thread does the network work, app-set
 callbacks only enqueue events for the main game loop to render.

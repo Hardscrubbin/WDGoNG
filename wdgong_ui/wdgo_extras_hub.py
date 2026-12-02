@@ -131,7 +131,7 @@ def config_file() -> str:
 def cache_dir() -> str:
     """The verified hub checkout. As root it lives in a private cache owned by the
     unprivileged hub account (reachable without crossing root's home)."""
-    env = os.environ.get("WDGO_HUB_CACHE")
+    env = None if _is_root() else os.environ.get("WDGO_HUB_CACHE")   # root: fixed place only
     if env:
         return os.path.join(os.path.abspath(env), "checkout")
     if _is_root():
@@ -189,7 +189,7 @@ def _fetch_account():
     dedicated unprivileged hub account - the same one however the game was started."""
     if not _is_root():
         return None
-    name = os.environ.get("WDGO_HUB_USER") or HUB_USER
+    name = HUB_USER                       # root: the fixed account, never one named by the environment
     a = _account(name)
     if a is None and name == HUB_USER:
         # first use on an install updated with git pull (setup.sh never ran): create
@@ -243,7 +243,7 @@ def _verify_account():
     except HubError:
         fetch = None
     bad = _forbidden_uids() | ({fetch[1]} if fetch else set())
-    for name in (os.environ.get("WDGO_HUB_VERIFY_USER"), VERIFY_USER, VERIFY_FALLBACK):
+    for name in ((None if _is_root() else os.environ.get("WDGO_HUB_VERIFY_USER")), VERIFY_USER, VERIFY_FALLBACK):
         a = _account(name)
         if a is not None and a[1] not in bad:
             return a
