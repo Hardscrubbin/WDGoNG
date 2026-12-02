@@ -15,7 +15,7 @@ if ! git rev-parse --git-dir >/dev/null 2>&1; then
 fi
 names_file=$(mktemp) || { echo "secret-guard: cannot create a temp file - commit blocked"; exit 1; }
 trap 'rm -f "$names_file"' EXIT
-if ! git diff --cached --name-only -z --diff-filter=ACMR > "$names_file"; then
+if ! git diff --cached --name-only -z --diff-filter=ACMRT > "$names_file"; then
     echo "secret-guard: cannot list the staged files - commit blocked"; exit 1
 fi
 [ -s "$names_file" ] || exit 0
@@ -40,8 +40,9 @@ while IFS= read -r -d '' f; do
 done < "$names_file"
 
 # 2) Secret CONTENT: the FULL staged blob of every staged file (binary ones too),
-#    not only the added diff lines. Placeholder TOKENS are cut out (never the whole
-#    line, so a real value next to an example on the same line is still caught).
+#    not only the added diff lines, scanned exactly as it is - no "example" text is
+#    cut out (that could hide a real value). The whole tree passes as it is today;
+#    if a template ever needs a key-shaped example, give it a value no pattern matches.
 scan_file=$(mktemp) || { echo "secret-guard: cannot create a temp file - commit blocked"; exit 1; }
 trap 'rm -f "$names_file" "$scan_file"' EXIT
 while IFS= read -r -d '' f; do
@@ -51,14 +52,6 @@ while IFS= read -r -d '' f; do
     fi
     printf '\n' >> "$scan_file"
 done < "$names_file"
-if ! LC_ALL=C sed -E -i.bak \
-        -e 's/your-[a-z0-9-]*(key|token|name|pass)[a-z0-9_-]*//g' \
-        -e 's/<[a-z0-9_-]+>//g' -e 's/[xX]{4,}//g' -e 's/0{16,}//g' \
-        -e 's/[Pp][Ll][Aa][Cc][Ee][Hh][Oo][Ll][Dd][Ee][Rr]//g' -e 's/[a-z0-9_-]*-here//g' \
-        "$scan_file"; then
-    echo "secret-guard: cannot prepare the content scan - commit blocked"; exit 1
-fi
-rm -f "$scan_file.bak"
 
 # grep: 0 = found (block), 1 = not found, anything else = the scan itself failed (block)
 check() {

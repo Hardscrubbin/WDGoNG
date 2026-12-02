@@ -1156,6 +1156,7 @@ def prepare(s: Sys, j: Journal, card: dict, stop: threading.Event = None) -> str
             raise StepError("%s is managed by %s" % (base, d))
         if nm["nm"] == "ok" and nm["managed"]:
             raise StepError("NetworkManager took %s over meanwhile - not changed" % base)
+        check(base)                          # the reads above went by NAME: still the same interface?
         st = j.step("set_type", iface=base, ifindex=mon_idx, type="monitor")
         _nl("set monitor type", s.nl_set_type, mon_idx, "monitor")
         j.done(st)
