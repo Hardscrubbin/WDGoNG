@@ -391,15 +391,15 @@ def main():
                              Rectangle((sw - dw) / 2, (sh - dh) / 2, dw, dh), Vector2(0, 0), 0, WHITE)
         end_drawing()
 
-    _fit = {"done": False, "t0": get_time()}
+    _autofit_st = {"done": False, "t0": get_time()}   # unique name: main() is one scope, never reuse it
 
     def autofit():
         """Once, ~1.5 s after start: if the window runs past the monitor (desktop
         panel / title bar), maximize it so the WM fits it into the free area.
         Wayland gives no window position (stays 0,0) -> nothing happens there."""
-        if _fit["done"] or get_time() - _fit["t0"] < 1.5:
+        if _autofit_st["done"] or get_time() - _autofit_st["t0"] < 1.5:
             return
-        _fit["done"] = True
+        _autofit_st["done"] = True
         if os.environ.get("WDGO_NO_AUTOFIT") or is_window_fullscreen():
             return
         try:
@@ -3640,14 +3640,14 @@ def main():
                     lines = wrap_px(mono, desc, tfs, maxw)
                     _lh = line_h(tfs)
                     _slot = (by1 - 8) - (by0 + 8)            # vertical room between header + terminal
-                    _fit = max(1, (_slot - (pad * 2 - 6)) // _lh)   # lines that fit with no footer
-                    _overflow = len(lines) > _fit
+                    _tip_fit = max(1, (_slot - (pad * 2 - 6)) // _lh)   # lines that fit with no footer
+                    _overflow = len(lines) > _tip_fit
                     # restart at the top whenever the selected item changes
                     _tk = items[sel][1]
                     if _tk != tip_key:
                         tip_key = _tk; tip_scroll = 0; tip_auto_t = t
                     if _overflow:
-                        _vis = max(1, _fit - 1)              # reserve one line for the footer hint
+                        _vis = max(1, _tip_fit - 1)              # reserve one line for the footer hint
                         _maxs = max(0, len(lines) - _vis)
                         _moved = False
                         if is_key_pressed(KEY_RIGHT_BRACKET) or is_key_pressed(KEY_PAGE_DOWN):
