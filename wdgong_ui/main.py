@@ -239,7 +239,7 @@ MENU_DESC = {
     "USB": "Toggle the USB port power (AIO GPIO).",
     "Whitelist": "Edit the ignored-MAC whitelist.",
     "Radio (WiFi card)": "Pick ESP32 or a host AC1200 card per WiFi function (both connected).",
-    "Multi-Card Monitor": "TEST MODE (experimental): pick USB Wi-Fi cards, [S] then [Y] to confirm; they enter monitor mode and hop channels. Nothing is captured or sent and your internet card is untouched. The test keeps running after [ESC] (HUD shows MON:TEST); [S] on the map or SYSTEM > STOP ALL stops it and restores the cards. [W] saves AP observations (from beacons/probes) as GPS-tagged wardrive rows - no raw frames, no client data, nothing transmitted. [P] pins a card to 2.4 or 5 GHz. [X] forgets the preferred host card (pre-picked, marked PREFERRED). [SPACE]/[P] edit the picked set while a test runs, then [ENTER] switches cards without ending the wardrive.",
+    "Multi-Card Monitor": "TEST MODE (experimental): pick USB Wi-Fi cards, [S] then [Y] to confirm; they enter monitor mode and hop channels. Nothing is saved or sent and your internet card is untouched. Each card shows APs NOW / TOTAL: unique access points heard in the last 20 s / since the test started. The test keeps running after [ESC] (HUD shows MON:TEST); [S] on the map or SYSTEM > STOP ALL stops it and restores the cards. [W] saves AP observations (from beacons/probes) as GPS-tagged wardrive rows - no raw frames, no client data, nothing transmitted. [P] pins a card to 2.4 or 5 GHz. [X] forgets the preferred host card (pre-picked, marked PREFERRED). [SPACE]/[P] edit the picked set while a test runs, then [ENTER] switches cards without ending the wardrive.",
     "Upload WPA-SEC": "Upload handshakes to WPA-sec (cloud cracking).",
     "Download WPA-SEC": "Download cracked passwords from WPA-sec.",
     "Upload WiGLE": "Upload wardriving CSV to wigle.net (needs WDG_WIGLE_NAME + WDG_WIGLE_TOKEN).",
@@ -4782,7 +4782,7 @@ def main():
             _subx = 24 + tw(dispB, "MULTI-CARD MONITOR", 24, 1) + 16
             _sub = ("// multi-card Wi-Fi monitor + channel hop + AP observations to wardrive"
                     if bk.monitor_rx_wanted() else
-                    "// multi-card Wi-Fi monitor + channel hop (no capture)")
+                    "// multi-card Wi-Fi monitor + channel hop + live AP count (nothing saved)")
             text(mono, clip_px(mono, _sub, 16, W - 20 - _subx), _subx, 18, 16, DIM)
             # state-dependent banner: live phases first, then the last result, else test-mode
             _mon_st = bk.monitor_status()
@@ -4825,7 +4825,7 @@ def main():
             else:
                 _btxt = ("TEST MODE - picked cards go to monitor mode and hop channels; "
                          + ("AP observations to wardrive only (experimental)"
-                            if bk.monitor_rx_wanted() else "nothing is captured (experimental)"))
+                            if bk.monitor_rx_wanted() else "live AP count, nothing saved (experimental)"))
                 _bcol = MAGENTA; _bfill = C(255, 46, 136, 28)
             draw_rectangle(24, 56, W - 48, 30, _bfill)
             draw_rectangle_lines_ex(Rectangle(24, 56, W - 48, 30), 1, _bcol)
@@ -4926,6 +4926,8 @@ def main():
                 # real value, whichever is larger; MODEL takes the slack and is clipped.
                 # If the row cannot fit W the least important right columns are dropped
                 # (CYCLE first, then CHANS, then LINK) instead of drawing off-screen.
+                # APs (now / total) outlives them all; if even that cannot fit it moves
+                # to the start of line 2 as a badge, so the counter is never lost.
                 _hy = 150; _hdc = C(120, 140, 160, 255)
                 _x0 = 40; _xend = W - 40
                 _gap = int(tw(mono, " ", 15)) * 2 + 6
@@ -4940,10 +4942,20 @@ def main():
                              for c in mon_cards]
                 _cyc_vals = ["%d ms" % plan["per_card"].get(c["phy"], {}).get("cycle_ms", 0)
                              for c in mon_cards]
+                def _ap_pair(c):          # (now, total) strings, or None without a readout
+                    _r = (_mon_cstat.get(c["phy"]) or {}).get("rx") or {}
+                    if _r.get("ap_now") is None and _r.get("ap_total") is None:
+                        return None
+                    _tot = int(_r.get("ap_total") or 0)
+                    return ("%d" % int(_r.get("ap_now") or 0),
+                            "50000+" if _tot >= 50000 else "%d" % _tot)
+                _aps_vals = [" / ".join(_ap_pair(c) or ("-",)) for c in mon_cards]
                 _pick_w = int(tw(monoB, "[x]", 18))
                 _cols = [["phy", _colw("PHY / IFACE", _phy_vals, 17, mono), "PHY / IFACE"],
                          ["usb", _colw("USB PORT", _usb_vals, 17, mono), "USB PORT"],
                          ["cls", _colw("CLASS", ["SUPPORTED", "candidate", "NO DRIVER"], 15, monoB), "CLASS"],
+                         # reserve 3+4 digits so the columns do not jump as the counts grow
+                         ["aps", _colw("APs", _aps_vals + ["000 / 0000"], 18, monoB), "APs"],
                          ["lnk", _colw("LINK", ["DOWN", "UP"], 16, monoB), "LINK"],
                          ["chn", _colw("CHANS", _chn_vals or ["0"], 18, monoB), "CHANS"],
                          ["cyc", _colw("CYCLE", _cyc_vals or ["0 ms"], 17, mono), "CYCLE"]]
@@ -4952,10 +4964,11 @@ def main():
                 def _rowfits(cols):                           # fits with MODEL at its minimum?
                     return (_pick_w + _gap + _model_min + _gap
                             + sum(w for _, w, _ in cols) + _gap * len(cols)) <= (_xend - _x0)
-                for _dk in ("cyc", "chn", "lnk"):
+                for _dk in ("cyc", "chn", "lnk", "aps"):
                     if _rowfits(_cols):
                         break
                     _cols = [cc for cc in _cols if cc[0] != _dk]
+                _aps_badge = all(cc[0] != "aps" for cc in _cols)   # no room -> badge on line 2
                 _fixed = sum(w for _, w, _ in _cols) + _gap * len(_cols)
                 # MODEL takes its natural width (so the columns sit left, trailing space
                 # on the right) and only shrinks toward the minimum when space is tight.
@@ -5009,6 +5022,14 @@ def main():
                     if "cls" in _colx:
                         text(monoB, "NO DRIVER" if _nodrv else ("SUPPORTED" if _qual else "candidate"),
                              _colx["cls"], ry, 15, DANGER if _nodrv else (SUCCESS if _qual else WARN))
+                    _ap = _ap_pair(c)
+                    if "aps" in _colx:        # now in green, " / total" in ice
+                        if _ap:
+                            text(monoB, _ap[0], _colx["aps"], ry, 18, SUCCESS)
+                            text(monoB, " / " + _ap[1], _colx["aps"] + int(tw(monoB, _ap[0], 18)),
+                                 ry, 18, ICE)
+                        else:
+                            text(monoB, "-", _colx["aps"], ry, 18, DIM)
                     if "lnk" in _colx:
                         text(monoB, "UP" if c["up"] else "DOWN", _colx["lnk"], ry, 16,
                              SUCCESS if c["up"] else DIM)
@@ -5019,7 +5040,7 @@ def main():
                     # second line: live per-card state while the test runs; after it, the
                     # card's final state until the result is cleared; else the plan / why left out
                     _cst = _mon_cstat.get(c["phy"])
-                    _l2 = None; _c2 = DIM
+                    _l2 = None; _c2 = DIM; _t2 = ""     # _t2: soft DIM tail after the state
                     if _mon_run and _cst:
                         _reason = _cst.get("reason")
                         if _reason:              # the card dropped out mid-test: say how it ended
@@ -5040,8 +5061,13 @@ def main():
                             if _cs == "hopping":
                                 _l2 = "HOPPING" + _frl + " - %d hops" % _cst.get("hops", 0); _c2 = SUCCESS
                                 _crx = _cst.get("rx") or {}       # M3 receive readout per card
+                                # receive runs in every test (AP counter); without [W] a
+                                # receive problem only costs the count -> say so softly
                                 if _crx.get("state") == "failed":
-                                    _l2 += " - RX OFF: " + (_crx.get("why") or "unknown"); _c2 = WARN
+                                    if _rxw:
+                                        _l2 += " - RX OFF: " + (_crx.get("why") or "unknown"); _c2 = WARN
+                                    else:
+                                        _t2 = " - AP count n/a: " + (_crx.get("why") or "unknown")
                                 elif _crx.get("state") == "on":
                                     _obs = int(_crx.get("obs", 0))
                                     _drp = _crx.get("drops") or {}
@@ -5049,9 +5075,10 @@ def main():
                                     if (_obs == 0 and int(_crx.get("frames", 0)) >= 20
                                             and (int(_drp.get("no_flags", 0)) > 0
                                                  or int(_drp.get("no_channel", 0)) > 0)):
-                                        _l2 += " - RX: driver gives no channel/flags info"; _c2 = WARN
-                                    else:
-                                        _l2 += " - RX %d obs" % _obs
+                                        if _rxw:
+                                            _l2 += " - RX: driver gives no channel/flags info"; _c2 = WARN
+                                        else:
+                                            _t2 = " - AP count n/a: driver gives no channel/flags info"
                                     _lost = int(_crx.get("lost", 0)) + int(_crx.get("overflow", 0))
                                     if _lost > 0:
                                         _l2 += " - lost %d" % _lost; _c2 = WARN
@@ -5109,6 +5136,8 @@ def main():
                     # PHY/IFACE column; drawn in their own colours, separated by " | "
                     _by = ry + _m2y; _bx2 = _x_model; _bsz = 16
                     _segs = []
+                    if _aps_badge and _ap:       # the APs column did not fit -> lead line 2
+                        _segs.append(("APs %s/%s" % _ap, SUCCESS))
                     if _pm:
                         _segs.append(("PIN " + _pm, ICE))
                     if _pref_phy and c["phy"] == _pref_phy:
@@ -5129,8 +5158,12 @@ def main():
                     _avail2 = _xend - _bx2
                     if _s2 and _avail2 > 24:     # skip if badges already filled the row
                         _fs = 16
-                        while _fs > 12 and tw(_f2, _s2, _fs) > _avail2: _fs -= 1
-                        text(_f2, clip_px(_f2, _s2, _fs, _avail2), _bx2, _by, _fs, _c2)
+                        while _fs > 12 and tw(_f2, _s2 + _t2, _fs) > _avail2: _fs -= 1
+                        _s2c = clip_px(_f2, _s2, _fs, _avail2)
+                        text(_f2, _s2c, _bx2, _by, _fs, _c2)
+                        _t2x = _bx2 + int(tw(_f2, _s2c, _fs))
+                        if _t2 and _s2c == _s2 and _xend - _t2x > 24:   # DIM tail in what is left
+                            text(_f2, clip_px(_f2, _t2, _fs, _xend - _t2x), _t2x, _by, _fs, DIM)
                 _lb = _hy + 36 + _rows_fit * _mrh          # just under the card list
                 if len(mon_cards) > _rows_fit:
                     text(mono, "cards %d-%d of %d   [UP/DOWN] scroll" % (
@@ -5171,7 +5204,10 @@ def main():
                 _rxtop = _mon_st.get("rx") or {}
                 _rxs = bk.monitor_rx_stats()
                 if _rxtop.get("note"):           # supervisor could not harden receive -> it is off
-                    _wds = "Wardrive off: " + str(_rxtop["note"]); _wdc = WARN
+                    if _rxw:                     # [W] on: the player wanted rows saved
+                        _wds = "Wardrive off: " + str(_rxtop["note"]); _wdc = WARN
+                    else:                        # only the live AP counter is affected
+                        _wds = "AP count off: " + str(_rxtop["note"]); _wdc = DIM
                 elif _rxs.get("on") or _rxs.get("written"):
                     _new = int(_rxs.get("new", 0))
                     _wds = "Wardrive: %d new APs, %d updates" % (
