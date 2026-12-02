@@ -49,6 +49,7 @@ MAX_BSSIDS = 512
 SAMPLES = 3
 AP_NOW_S = 20.0                                 # "visible now" = heard within this window
 MAX_SEEN = 50000                                # lifetime unique-AP tally cap per card (memory)
+MAX_RECENT = 5000                               # "now" table cap: a spoofed-beacon flood stays bounded
 GONE_ERRNOS = (errno.ENETDOWN, errno.ENXIO, errno.ENODEV)
 
 
@@ -222,7 +223,8 @@ class Aggregator:
         b = o["bssid"]
         if len(self.seen_total) < MAX_SEEN:
             self.seen_total.add(b)
-        self.seen_recent[b] = t_rx
+        if b in self.seen_recent or len(self.seen_recent) < MAX_RECENT:
+            self.seen_recent[b] = t_rx          # full table: known APs still refresh, new ones wait
         e = self.table.get(b)
         if e is None:
             if len(self.table) >= MAX_BSSIDS:

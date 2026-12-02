@@ -8,7 +8,6 @@ when both are present.
 import glob
 import os
 import re
-import shutil
 import subprocess
 
 # USB Wi-Fi chipsets that do monitor + injection on Linux (mac80211 drivers).
@@ -24,12 +23,17 @@ _MONITOR_USB_IDS = {
 _MONITOR_NAME_RE = re.compile(r"rtl88(12|11|14)|8812au|8811au|awus036ac|mt79\d\d|mt76\d\d|mediatek", re.I)
 
 
+_SYS_DIRS = ("/usr/sbin", "/usr/bin", "/sbin", "/bin")
+
+
 def _run(argv, timeout=4):
-    if argv and argv[0] in ("iw", "ip") and not shutil.which(argv[0]):
-        # /usr/sbin is often missing from a non-root PATH (iw / ip live there)
-        argv = [next((p for p in ("/usr/sbin/" + argv[0], "/sbin/" + argv[0]) if os.path.exists(p)),
-                     argv[0])] + argv[1:]
-    env = dict(os.environ, LC_ALL="C", LANG="C")       # stable, untranslated tool output
+    # the game may run as root: system tools come from the system directories only
+    # (never a bare name that a user-writable directory early in $PATH could supply);
+    # a missing tool gives a path that fails to run -> '' like any other failure
+    if argv and "/" not in argv[0]:
+        argv = [next((d + "/" + argv[0] for d in _SYS_DIRS if os.access(d + "/" + argv[0], os.X_OK)),
+                     "/usr/sbin/" + argv[0])] + list(argv[1:])
+    env = {"PATH": ":".join(_SYS_DIRS), "LC_ALL": "C", "LANG": "C"}   # stable, untranslated output
     try:
         return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env).stdout
     except (OSError, subprocess.SubprocessError):
@@ -229,7 +233,7 @@ _DRIVERLESS_HINT = {
 
 def iw_available() -> bool:
     """True when the `iw` tool can be run (needed to list a card's channels)."""
-    return bool(shutil.which("iw")) or any(os.path.exists(p) for p in ("/usr/sbin/iw", "/sbin/iw"))
+    return any(os.access(d + "/iw", os.X_OK) for d in _SYS_DIRS)   # the same place _run takes it from
 
 
 def _default_route_ifaces() -> set:
