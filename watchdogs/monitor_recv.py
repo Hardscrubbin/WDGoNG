@@ -47,6 +47,8 @@ MAX_AGE_S = 2.0
 OFFSET_JUMP_S = 0.05
 MAX_BSSIDS = 512
 SAMPLES = 3
+AP_NOW_S = 20.0                                 # "visible now" = heard within this window
+MAX_SEEN = 50000                                # lifetime unique-AP tally cap per card (memory)
 GONE_ERRNOS = (errno.ENETDOWN, errno.ENXIO, errno.ENODEV)
 
 
@@ -203,14 +205,24 @@ def frame_meta(n: int, flags: int, anc, addr):
 
 
 class Aggregator:
-    """Per flush window and BSSID: best metadata + up to 3 measured samples."""
+    """Per flush window and BSSID: best metadata + up to 3 measured samples.
+    Also the card's live AP tally: unique BSSIDs heard in the last AP_NOW_S
+    seconds ("now") and since the receive started ("total"). Counted in RAM
+    only - nothing here is written anywhere."""
 
     def __init__(self):
         self.table = {}
         self.overflow = 0
+        self.seen_total = set()              # every BSSID this card heard (capped)
+        self.seen_recent = {}                # BSSID -> last receive time (monotonic)
+        self.ap_now = 0                      # published by refresh() on the receive thread
+        self.ap_total = 0
 
     def add(self, o: dict, t_rx: float, ts_real: float) -> None:
         b = o["bssid"]
+        if len(self.seen_total) < MAX_SEEN:
+            self.seen_total.add(b)
+        self.seen_recent[b] = t_rx
         e = self.table.get(b)
         if e is None:
             if len(self.table) >= MAX_BSSIDS:
@@ -222,6 +234,16 @@ class Aggregator:
         if o["rssi"] is None:
             return                              # metadata only: never a measurement
         e["m"].append((o["rssi"], o["mhz"], t_rx, ts_real))   # full precision: no rounding into the future
+
+    def refresh(self, now: float) -> None:
+        """Drop BSSIDs not heard for AP_NOW_S and publish both counts. Runs on
+        the receive thread only (the same one as add()), so status() from the
+        supervisor thread just reads two ints."""
+        cut = now - AP_NOW_S
+        for b in [b for b, t in self.seen_recent.items() if t < cut]:
+            del self.seen_recent[b]
+        self.ap_now = len(self.seen_recent)
+        self.ap_total = len(self.seen_total)
 
     def take(self) -> list:
         items = []
@@ -259,7 +281,8 @@ class Receiver:
 
     def status(self) -> dict:
         return {"state": self.state, "why": self.why, "frames": self.frames, "obs": self.observed,
-                "lost": self.lost, "overflow": self._agg.overflow, "drops": dict(self.drops)}
+                "lost": self.lost, "overflow": self._agg.overflow, "drops": dict(self.drops),
+                "ap_now": self._agg.ap_now, "ap_total": self._agg.ap_total}
 
     def _drop(self, why: str, n: int = 1) -> None:
         self.drops[why] = self.drops.get(why, 0) + n
@@ -369,6 +392,7 @@ class Receiver:
 
     def flush(self) -> None:
         self._next_flush = time.monotonic() + FLUSH_S
+        self._agg.refresh(time.monotonic())
         if self.sock is not None:
             try:
                 self.lost += self.sock.stats()[1]

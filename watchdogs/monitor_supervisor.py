@@ -2026,6 +2026,7 @@ class Supervisor:
         self._latest_state = None
         self._state_lock = threading.Lock()
         self.rx_wanted = False               # M3, from the start request (frozen for the session)
+        self.obs_wanted = True               # hand observations to the app (False = count only)
         self.rx_note = ""                    # why receive is off although it was asked for
         self._obs = {}                       # phy -> pending observation items (coalesced)
         self._obs_lock = threading.Lock()
@@ -2210,6 +2211,7 @@ class Supervisor:
         self.workers = [CardWorker(self.s, c, self.run_dir, self.session, self.stop)
                         for c in sorted(cards, key=lambda c: int(c["phy"][3:]))]
         self.rx_wanted = req.get("rx") is True
+        self.obs_wanted = req.get("obs") is not False   # absent = the old protocol: send them
         ok = True
         try:
             for w in self.workers:           # phase 1: every lock + check, nothing changed
@@ -2234,7 +2236,7 @@ class Supervisor:
                         self.rx_wanted, self.rx_note = False, why
                 for w in self.workers:
                     w.rx_wanted = self.rx_wanted
-                    w.on_obs = self.emit_obs
+                    w.on_obs = self.emit_obs if self.obs_wanted else None   # None: tally only
                 self.emit({"ev": "ready"})
                 for w in self.workers:
                     w.thread = threading.Thread(target=w.run, daemon=True)

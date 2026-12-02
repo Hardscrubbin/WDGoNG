@@ -2230,7 +2230,10 @@ class Backend:
         with self._mon_lock:                  # vs close() / STOP: no start once they began
             why = ("quitting" if self._stopping else "cancelled" if self._mon_cancel
                    else "timed out" if deadline is not None and time.monotonic() >= deadline
-                   else sess.start(cards, plan["dwell_ms"], rx=rx))
+                   else sess.start(cards, plan["dwell_ms"], rx=rx, count=True))
+            # count=True: every test receives for the live per-card AP tally
+            # ("now" / "total" on each card); `rx` ([W]) alone decides whether the
+            # observations are also written as wardrive rows
             if not why:
                 if not keep_rx:
                     self._mon_rx = {}

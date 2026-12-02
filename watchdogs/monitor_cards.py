@@ -139,11 +139,12 @@ class LateRecovery:
 class _Run:
     """One supervisor run: its own process, lease, session id and stop flag."""
 
-    def __init__(self, lease, cards, dwell_ms, rx=False):
+    def __init__(self, lease, cards, dwell_ms, rx=False, count=False):
         self.lease = lease
         self.cards = cards
         self.dwell_ms = int(dwell_ms)
         self.rx = bool(rx)                   # M3: AP announcements to the wardrive (frozen)
+        self.count = bool(count)             # receive only for the live per-card AP tally
         self.obs_q = queue.Queue(maxsize=OBS_QUEUE_MAX)
         self.obs_dropped = 0
         self.session = os.urandom(4).hex()
@@ -195,10 +196,12 @@ class MonitorSession:
                 self._st.update(kw)
 
     # ---- start / stop ---------------------------------------------------
-    def start(self, cards: list, dwell_ms: int, rx: bool = False) -> str:
+    def start(self, cards: list, dwell_ms: int, rx: bool = False, count: bool = False) -> str:
         """Reserve `cards` ([{phy, mac, iface, driver, usb_port, freqs}]) and start a
         run in the background. `rx`: also hand AP announcements to on_obs (frozen
-        for this run). '' = accepted (watch status()), else why not."""
+        for this run). `count`: receive anyway, only for the live per-card AP
+        tally in the card status (nothing crosses the pipe, nothing is stored).
+        '' = accepted (watch status()), else why not."""
         phys = [c["phy"] for c in cards]
         with self._lock:
             if self._closed:
@@ -209,7 +212,7 @@ class MonitorSession:
                 lease = self._table.reserve(OWNER, phys)
             except radio_lease.Busy as e:
                 return "%s is in use by %s" % (e.phy, e.owner)
-            run = _Run(lease, cards, dwell_ms, rx=rx)
+            run = _Run(lease, cards, dwell_ms, rx=rx, count=count)
             self._run = run
             self._st = {"state": "starting", "cards": {}, "error": "", "reason": "", "restored": [],
                         "failed": [], "session": run.session, "started": False, "results": {},
@@ -450,8 +453,10 @@ class MonitorSession:
                        "cards": [dict(c, dwell_ms=r.dwell_ms) for c in r.cards]}
             if r.rx:
                 self._start_obs_consumer(r)      # first: no receive without its consumer
-            if r.rx:
-                payload["rx"] = True
+            if r.rx or r.count:
+                payload["rx"] = True             # receive on: the live AP tally runs
+                if not r.rx:
+                    payload["obs"] = False       # count only: observations stay in the helper
             with r.lock:
                 try:
                     if not r.cancel.is_set():
