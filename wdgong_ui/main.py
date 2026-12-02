@@ -4899,19 +4899,25 @@ def main():
             # the transient hint row and the plan panel never overlap at LARGE/XL text.
             # Computed here (before the card list) so _rows_fit and the panel share one
             # top edge (_ty) and the list never runs under the moved-up panel. ---
-            _ft1 = "[SPC] pick  [P] pin  [ENTER] switch  [S] start/stop  [X] forget pref"
-            _ft2 = "[B] band  [LT/RT] dwell  [W] wardrive  [D] driver  [R] detect"
-            _ft = _ft1 + "  " + _ft2
-            _ffs = 19
-            while _ffs > 15 and tw(mono, _ft, _ffs) > W - 60: _ffs -= 1
-            _leg_one = tw(mono, _ft, _ffs) <= W - 60       # one line, or split in half
-            if not _leg_one:
-                _ffs = 19
-                while _ffs > 15 and (tw(mono, _ft1, _ffs) > W - 60
-                                     or tw(mono, _ft2, _ffs) > W - 60): _ffs -= 1
-            _leg_bot_y = H - 8 - line_h(_ffs, 0)           # top y of the lowest legend line
-            _leg_top = _leg_bot_y if _leg_one else _leg_bot_y - line_h(_ffs, 4)
-            _hint_y = _leg_top - line_h(16, 4)             # transient hint / PIN row above it
+            # key legend = a 2 x 5 table (cards on top, test control below); every column
+            # is as wide as its widest cell so both rows start at the same x
+            _leg_rows = ((("[SPC]", "pick"), ("[P]", "pin"), ("[X]", "forget pref"),
+                          ("[D]", "driver"), ("[R]", "detect")),
+                         (("[S]", "start/stop"), ("[ENTER]", "switch"), ("[B]", "band"),
+                          ("[LT/RT]", "dwell"), ("[W]", "wardrive")))
+            _ffs = 17
+            while True:
+                _leg_cw = [max(tw(monoB, _r[_j][0], _ffs) + tw(mono, " " + _r[_j][1], _ffs)
+                               for _r in _leg_rows) for _j in range(5)]
+                _leg_gap = ((W - 80) - sum(_leg_cw)) / 4.0     # spread over 40 .. W-40
+                if _ffs <= 15 or _leg_gap >= 1.5 * tw(mono, " ", _ffs):
+                    break
+                _ffs -= 1
+            _leg_gap = max(0.0, _leg_gap)
+            _leg_bot_y = H - 8 - line_h(_ffs, 0)           # top y of the lower legend row
+            _leg_top = _leg_bot_y - line_h(_ffs, 5)        # top y of the upper legend row
+            _leg_sep_y = _leg_top - 6                      # thin separator above the legend
+            _hint_y = _leg_sep_y - line_h(16, 4)           # transient hint / PIN row above it
             _ty = min(H - 176, _hint_y - 6 - 118)          # panel top; never below its old slot
             if not mon_cards and (bk.monitor_inventory()[3] or mon_inv_ver < 1):
                 text(monoB, "reading cards...", 40, 180, 22, ICE)
@@ -5271,14 +5277,15 @@ def main():
                 while len(_pi) > 10 and tw(monoB, _pi, 16) > W - 80:
                     _pi = _pi[:-4] + "..."
                 text(monoB, _pi, 40, _hint_y, 16, WARN)
-            # key legend (sizes/positions computed with the bottom block, above): one
-            # readable line, or split in half onto two lines (second half on the lower
-            # row) rather than shrink below ~15 for the low-vision read
-            if _leg_one:
-                text(mono, _ft, 40, _leg_bot_y, _ffs, MAGENTA)
-            else:
-                text(mono, _ft1, 40, _leg_top, _ffs, MAGENTA)
-                text(mono, _ft2, 40, _leg_bot_y, _ffs, MAGENTA)
+            # key legend table (sizes/positions computed with the bottom block, above):
+            # key token in bold magenta, the action after it in plain readable text
+            draw_line(40, _leg_sep_y, W - 40, _leg_sep_y, EDGE)
+            for _ri, _r in enumerate(_leg_rows):
+                _lx = 40.0; _ly = _leg_bot_y if _ri else _leg_top
+                for _j, (_lk, _lw) in enumerate(_r):
+                    text(monoB, _lk, int(_lx), _ly, _ffs, MAGENTA)
+                    text(mono, " " + _lw, int(_lx) + int(tw(monoB, _lk, _ffs)), _ly, _ffs, TXT)
+                    _lx += _leg_cw[_j] + _leg_gap
 
         if wl_screen:
             draw_rectangle(0, 0, W, H, C(4, 7, 12, 255))
