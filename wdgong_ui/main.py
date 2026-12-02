@@ -4895,6 +4895,24 @@ def main():
                 text(monoB, "[ENTER] switch to the picked set", 40, 133, 15, ICE)
             if bk.monitor_inventory()[3]:      # background read of the cards running
                 text(monoB, "reading cards...", W - 260, 133, 15, ICE)
+            # --- bottom block laid out bottom-up from MEASURED heights, so the legend,
+            # the transient hint row and the plan panel never overlap at LARGE/XL text.
+            # Computed here (before the card list) so _rows_fit and the panel share one
+            # top edge (_ty) and the list never runs under the moved-up panel. ---
+            _ft1 = "[SPC] pick  [P] pin  [ENTER] switch  [S] start/stop  [X] forget pref"
+            _ft2 = "[B] band  [LT/RT] dwell  [W] wardrive  [D] driver  [R] detect"
+            _ft = _ft1 + "  " + _ft2
+            _ffs = 19
+            while _ffs > 15 and tw(mono, _ft, _ffs) > W - 60: _ffs -= 1
+            _leg_one = tw(mono, _ft, _ffs) <= W - 60       # one line, or split in half
+            if not _leg_one:
+                _ffs = 19
+                while _ffs > 15 and (tw(mono, _ft1, _ffs) > W - 60
+                                     or tw(mono, _ft2, _ffs) > W - 60): _ffs -= 1
+            _leg_bot_y = H - 8 - line_h(_ffs, 0)           # top y of the lowest legend line
+            _leg_top = _leg_bot_y if _leg_one else _leg_bot_y - line_h(_ffs, 4)
+            _hint_y = _leg_top - line_h(16, 4)             # transient hint / PIN row above it
+            _ty = min(H - 176, _hint_y - 6 - 118)          # panel top; never below its old slot
             if not mon_cards and (bk.monitor_inventory()[3] or mon_inv_ver < 1):
                 text(monoB, "reading cards...", 40, 180, 22, ICE)
             elif not mon_cards:
@@ -4957,7 +4975,7 @@ def main():
                 draw_line(40, _hy + 22, W - 40, _hy + 22, EDGE)
                 _m2y = line_h(19, 2)                     # the card's 2nd line sits below the 1st
                 _mrh = max(48, _m2y + line_h(16, 4))     # scaled 2-line card height (2nd line = 16)
-                _rows_fit = max(1, (H - 176 - (_hy + 36)) // _mrh)
+                _rows_fit = max(1, (_ty - (_hy + 36)) // _mrh)
                 # cursor + scroll follow each other within the visible window
                 mon_sel = max(0, min(mon_sel, len(mon_cards) - 1))
                 if mon_sel < mon_scroll: mon_scroll = mon_sel
@@ -5145,8 +5163,7 @@ def main():
                 _n_dfs = sum(1 for ch in _uniq.values() if ch["dfs"] and ch["usable"])
                 _n_dis = sum(1 for ch in _uniq.values() if ch["off"])
 
-                # totals panel
-                _ty = H - 176
+                # totals panel (top edge _ty computed with the bottom block, above)
                 draw_rectangle(24, _ty, W - 48, 118, C(9, 13, 20, 235))
                 draw_rectangle_lines_ex(Rectangle(24, _ty, W - 48, 118), 1, EDGE)
                 text(mono, "PLAN TOTAL (%s)" % _band_lbl.get(mon_band, "?"), 44, _ty + 10, 16, TEAL)
@@ -5212,28 +5229,20 @@ def main():
                 _mm = mon_msg
                 while len(_mm) > 10 and tw(monoB, _mm, 16) > W - 80:   # cut to width
                     _mm = _mm[:-4] + "..."
-                text(monoB, _mm, 40, H - 56, 16, mon_msg_col)
+                text(monoB, _mm, 40, _hint_y, 16, mon_msg_col)
             elif plan.get("pin_issues"):
                 _pi = "PIN: " + "; ".join(plan["pin_issues"])
                 while len(_pi) > 10 and tw(monoB, _pi, 16) > W - 80:
                     _pi = _pi[:-4] + "..."
-                text(monoB, _pi, 40, H - 56, 16, WARN)
-            # key legend: one readable line, or split in half onto two lines (second
-            # half on the lower row) rather than shrink below ~15 for the low-vision read
-            _ft1 = "[SPC] pick  [P] pin  [ENTER] switch  [S] start/stop  [X] forget pref"
-            _ft2 = "[B] band  [LT/RT] dwell  [W] wardrive  [D] driver  [R] detect"
-            _ft = _ft1 + "  " + _ft2
-            _ffs = 19
-            while _ffs > 15 and tw(mono, _ft, _ffs) > W - 60: _ffs -= 1
-            if tw(mono, _ft, _ffs) <= W - 60:
-                text(mono, _ft, 40, H - 34, _ffs, MAGENTA)
+                text(monoB, _pi, 40, _hint_y, 16, WARN)
+            # key legend (sizes/positions computed with the bottom block, above): one
+            # readable line, or split in half onto two lines (second half on the lower
+            # row) rather than shrink below ~15 for the low-vision read
+            if _leg_one:
+                text(mono, _ft, 40, _leg_bot_y, _ffs, MAGENTA)
             else:
-                _ffs = 19
-                while _ffs > 15 and (tw(mono, _ft1, _ffs) > W - 60
-                                     or tw(mono, _ft2, _ffs) > W - 60): _ffs -= 1
-                _flh = line_h(_ffs, 4)
-                text(mono, _ft1, 40, H - 34 - _flh, _ffs, MAGENTA)
-                text(mono, _ft2, 40, H - 34, _ffs, MAGENTA)
+                text(mono, _ft1, 40, _leg_top, _ffs, MAGENTA)
+                text(mono, _ft2, 40, _leg_bot_y, _ffs, MAGENTA)
 
         if wl_screen:
             draw_rectangle(0, 0, W, H, C(4, 7, 12, 255))
