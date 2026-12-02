@@ -1143,6 +1143,19 @@ def prepare(s: Sys, j: Journal, card: dict, stop: threading.Event = None) -> str
             _nl("link down", s.link_set, mon_idx, False)
             j.done(st)
         check(base)
+        # the very last look before the type change - ALSO when the base was already
+        # DOWN (then the check above did not run): an outside manager or NetworkManager
+        # that took it meanwhile stops the start. Only these two: link reads of a DOWN
+        # interface fail on some drivers and would block cards that are fine.
+        try:
+            d = _daemon_on(s, base)
+            nm = nm_info(s, base)
+        except ReadError as e:
+            raise StepError(str(e))
+        if d:
+            raise StepError("%s is managed by %s" % (base, d))
+        if nm["nm"] == "ok" and nm["managed"]:
+            raise StepError("NetworkManager took %s over meanwhile - not changed" % base)
         st = j.step("set_type", iface=base, ifindex=mon_idx, type="monitor")
         _nl("set monitor type", s.nl_set_type, mon_idx, "monitor")
         j.done(st)

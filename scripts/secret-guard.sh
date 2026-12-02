@@ -39,30 +39,48 @@ while IFS= read -r -d '' f; do
     esac
 done < "$names_file"
 
-# 2) Secret CONTENT in the staged additions only. Strip obvious placeholders so
-#    templates and docs stay committable.
-diff_file=$(mktemp) || { echo "secret-guard: cannot create a temp file - commit blocked"; exit 1; }
-trap 'rm -f "$names_file" "$diff_file"' EXIT
-if ! git diff --cached --diff-filter=ACMR -U0 > "$diff_file"; then
-    echo "secret-guard: cannot read the staged changes - commit blocked"; exit 1
+# 2) Secret CONTENT: the FULL staged blob of every staged file (binary ones too),
+#    not only the added diff lines. Placeholder TOKENS are cut out (never the whole
+#    line, so a real value next to an example on the same line is still caught).
+scan_file=$(mktemp) || { echo "secret-guard: cannot create a temp file - commit blocked"; exit 1; }
+trap 'rm -f "$names_file" "$scan_file"' EXIT
+while IFS= read -r -d '' f; do
+    [ -z "$f" ] && continue
+    if ! git cat-file -p ":$f" >> "$scan_file"; then
+        echo "secret-guard: cannot read the staged $f - commit blocked"; exit 1
+    fi
+    printf '\n' >> "$scan_file"
+done < "$names_file"
+if ! LC_ALL=C sed -E -i.bak \
+        -e 's/your-[a-z0-9-]*(key|token|name|pass)[a-z0-9_-]*//g' \
+        -e 's/<[a-z0-9_-]+>//g' -e 's/[xX]{4,}//g' -e 's/0{16,}//g' \
+        -e 's/[Pp][Ll][Aa][Cc][Ee][Hh][Oo][Ll][Dd][Ee][Rr]//g' -e 's/[a-z0-9_-]*-here//g' \
+        "$scan_file"; then
+    echo "secret-guard: cannot prepare the content scan - commit blocked"; exit 1
 fi
-added=$(grep '^+' "$diff_file" | grep -v '^+++' || true)
-real=$(echo "$added" | grep -viE 'your-[a-z0-9-]*(key|token|name|pass)|placeholder|<[a-z0-9_-]+>|xxxx|0{16,}|-here$' || true)
+rm -f "$scan_file.bak"
 
-check() { if echo "$real" | grep -qE "$1"; then echo "BLOCKED content: $2"; fail=1; fi; }
+# grep: 0 = found (block), 1 = not found, anything else = the scan itself failed (block)
+check() {
+    local rc=0
+    LC_ALL=C grep -aqE -e "$1" "$scan_file" || rc=$?
+    if [ "$rc" -eq 0 ]; then echo "BLOCKED content: $2"; fail=1
+    elif [ "$rc" -ne 1 ]; then echo "secret-guard: content scan failed ($2) - commit blocked"; fail=1; fi
+}
 check 'BEGIN ([A-Z0-9]+ )?PRIVATE KEY'              "private key material"
 check 'WDGFLEET1:[0-9a-fA-F]{32}'                    "fleet key export line"
 check '(WDG_WPASEC_KEY|WARDRIVE_API_KEY|WIGLE_[A-Z_]+|WDG_[A-Z_]*KEY)=[0-9a-fA-F]{16,}' "real API key value"
 check '/(Users|home)/[a-z0-9_.-]+/\.wdgo' "private home secret dir"
 
-# 3) Device-specific literal patterns (gitignored, never committed).
-root=$(git rev-parse --show-toplevel 2>/dev/null || echo .)
+# 3) Device-specific literal patterns (gitignored, never committed). A pattern that
+#    grep cannot use (a typo) stops the commit too - it would silently protect nothing.
+root=$(git rev-parse --show-toplevel) || { echo "secret-guard: no work tree - commit blocked"; exit 1; }
 pat="$root/scripts/.secret-patterns.local"
 if [ -f "$pat" ]; then
-    while IFS= read -r rx; do
+    while IFS= read -r rx || [ -n "$rx" ]; do
         [ -z "$rx" ] && continue
         case "$rx" in \#*) continue ;; esac
-        if echo "$real" | grep -qE "$rx"; then echo "BLOCKED content: matches a local secret pattern"; fail=1; fi
+        check "$rx" "matches a local secret pattern"
     done < "$pat"
 fi
 

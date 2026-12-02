@@ -107,3 +107,4 @@ secrets.conf~
 prox_keys.json*
 wpasec_cracked.json*
 *.key.*
+.janos_meshcore*

@@ -128,13 +128,21 @@ class ClockWatch:
         if hasattr(os, "timerfd_create"):
             self.fd = os.timerfd_create(time.CLOCK_REALTIME, flags=os.TFD_NONBLOCK | os.TFD_CLOEXEC)
         else:
+            if ctypes.sizeof(ctypes.c_long) < 8:
+                # 32-bit: time_t may be 32 or 64 bits (t64 distributions) - the struct
+                # layout cannot be known here, so no guessing: receive stays off
+                raise OSError(errno.ENOSYS, "clock watch needs Python 3.13+ on a 32-bit system")
             self._libc = libc or _libc()
             fd = self._libc.timerfd_create(time.CLOCK_REALTIME, os.O_NONBLOCK | os.O_CLOEXEC)
             if fd < 0:
                 e = ctypes.get_errno() or errno.ENOSYS
                 raise OSError(e, "timerfd_create: %s" % os.strerror(e))
             self.fd = fd
-        self._arm()
+        try:
+            self._arm()
+        except BaseException:
+            os.close(self.fd)                   # never leak the timer when arming fails
+            raise
 
     def _arm(self):
         when = time.time() + 10 ** 8
