@@ -12,7 +12,7 @@ Open-world hacking RPG for the ClockworkPi uConsole with real WiFi/BLE scanning,
 |-----------|-------------|
 | **ClockworkPi uConsole** | Handheld Linux console (ARM) |
 | **ESP32-C5 XIAO** | Seeed Studio XIAO ESP32-C5 with [projectZero](https://github.com/LOCOSP/projectZero) firmware |
-| **Python 3.11+** | Runtime (3.10 runs, but the Multi-Card AP receive and the Extras hub refresh need 3.11 APIs) |
+| **Python 3.11+** | Runtime (the Extras hub refresh needs 3.11) |
 | **AIO v2** *(optional)* | [HackerGadgets](https://hackergadgets.com/products/uconsole-aio-v2) extension board (GPS, LoRa SX1262, SDR, USB hub) |
 
 ### Quick Start

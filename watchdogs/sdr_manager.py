@@ -124,9 +124,8 @@ KEY_HUNT_GAIN = "40"
 KEY_HUNT_INTEG = "0.08"     # short integration -> fast revisit for a moving hunt
 KEY_HUNT_THR = 18.0         # dB over the bin's OWN background to call a fob burst
 KEY_HUNT_HOT_SPAN = 25.0    # dB above the threshold mapped onto the 0..1 "hot" scale
-# Tuned with test remotes at 1 m and 5-10 m: a fob is strong at 5-10 m anywhere in
-# the ~434 MHz car-remote band; at 1 m it overloads the receiver and the whole band
-# rises. Other ISM-band
+# A fob is strong at 5-10 m anywhere in the ~434 MHz car-remote band; very close it
+# overloads the receiver and the whole band rises. Other ISM-band
 # carriers and sensors usually sit nearby - hence a per-bin background and a narrow
 # target window instead of "strongest bin over the median floor".
 KEY_HUNT_TARGET = 434_400_000      # default: centre of the EU car-fob band (learn yours with [L])
@@ -450,8 +449,8 @@ class SDRManager:
         # Reject the RTL-SDR DC spike / centre spur (a fixed strong bin near the
         # tuning centre that otherwise dominates the peak on every sweep -> false
         # alerts at the centre, and masks real vehicle signals) and the noisy
-        # band edges. Verified: real service carriers sit >130 kHz off-centre,
-        # the DC spur ~86 kHz, so a 110 kHz centre guard separates them cleanly.
+        # band edges. The DC spur stays well inside a 110 kHz centre guard, real
+        # service carriers lie further off-centre.
         center = (lo + hi) / 2.0
         guard = max(4 * binw, 110_000)
         edge = binw

@@ -9,28 +9,44 @@
 # Run manually:              bash scripts/secret-guard.sh
 set -euo pipefail
 
-staged=$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null || true)
-[ -z "$staged" ] && exit 0
+# a guard that cannot read the index must stop the commit, never wave it through
+if ! git rev-parse --git-dir >/dev/null 2>&1; then
+    echo "secret-guard: not inside a git repository - commit blocked"; exit 1
+fi
+names_file=$(mktemp) || { echo "secret-guard: cannot create a temp file - commit blocked"; exit 1; }
+trap 'rm -f "$names_file"' EXIT
+if ! git diff --cached --name-only -z --diff-filter=ACMR > "$names_file"; then
+    echo "secret-guard: cannot list the staged files - commit blocked"; exit 1
+fi
+[ -s "$names_file" ] || exit 0
+staged=$(tr '\0' '\n' < "$names_file")
 fail=0
 
-# 1) Secret FILES that must never be tracked.
-while IFS= read -r f; do
+# 1) Secret FILES that must never be tracked (NUL-separated names: real paths,
+#    never git's quoted display form).
+while IFS= read -r -d '' f; do
     [ -z "$f" ] && continue
     case "$f" in
         secrets.conf.example|*/secrets.conf.example) ;;          # the public template
         secrets.conf|*/secrets.conf|secrets.conf.*|*/secrets.conf.*|secrets.conf~|*/secrets.conf~|\
         *.key|*.key.*|*.key~|fleet.key|*/fleet.key|prox.txt|*/prox.txt|prox_keys.json|*/prox_keys.json|\
-        .watchdogs_meshcore_key|*/.watchdogs_meshcore_key|.watchdogs_meshcore.json|*/.watchdogs_meshcore.json|\
-        .janos_meshcore*|*/.janos_meshcore*|.watchdogs_reticulum/*|*/.watchdogs_reticulum/*|\
-        wpasec_cracked.json|*/wpasec_cracked.json|*.potfile|.env|.env.*|*/.env|*/.env.*|\
+        .watchdogs_meshcore_key*|*/.watchdogs_meshcore_key*|.watchdogs_meshcore.json*|*/.watchdogs_meshcore.json*|\
+        .janos_meshcore*|*/.janos_meshcore*|.watchdogs_reticulum*|*/.watchdogs_reticulum*|\
+        prox_keys.json*|*/prox_keys.json*|fleet.key*|*/fleet.key*|\
+        wpasec_cracked.json*|*/wpasec_cracked.json*|*.potfile|.env|.env.*|*/.env|*/.env.*|\
         .wdgo/*|*/.wdgo/*|*.secret-patterns.local)
             echo "BLOCKED file: $f  (secret file — keep it gitignored)"; fail=1 ;;
     esac
-done <<< "$staged"
+done < "$names_file"
 
 # 2) Secret CONTENT in the staged additions only. Strip obvious placeholders so
 #    templates and docs stay committable.
-added=$(git diff --cached --diff-filter=ACMR -U0 2>/dev/null | grep '^+' | grep -v '^+++' || true)
+diff_file=$(mktemp) || { echo "secret-guard: cannot create a temp file - commit blocked"; exit 1; }
+trap 'rm -f "$names_file" "$diff_file"' EXIT
+if ! git diff --cached --diff-filter=ACMR -U0 > "$diff_file"; then
+    echo "secret-guard: cannot read the staged changes - commit blocked"; exit 1
+fi
+added=$(grep '^+' "$diff_file" | grep -v '^+++' || true)
 real=$(echo "$added" | grep -viE 'your-[a-z0-9-]*(key|token|name|pass)|placeholder|<[a-z0-9_-]+>|xxxx|0{16,}|-here$' || true)
 
 check() { if echo "$real" | grep -qE "$1"; then echo "BLOCKED content: $2"; fail=1; fi; }

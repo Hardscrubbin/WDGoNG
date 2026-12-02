@@ -110,8 +110,8 @@ CMD_SCAN_BT = "scan_bt"
 CMD_SCAN_AIRTAG = "scan_airtag"
 
 # Game auto-update: the in-game SYSTEM > Update Game checks the checkout's own
-# git upstream (origin/<branch>) and runs `git pull` — no hardcoded URL, so it
-# follows whatever branch the checkout tracks.
+# git upstream (origin/<branch>), fetches it and moves the checkout to it — no
+# hardcoded URL, so it follows whatever branch the checkout tracks.
 
 # Firmware flash settings (ESP32-C5)
 FIRMWARE_RELEASE_URL = "https://api.github.com/repos/LOCOSP/projectZero/releases/latest"

@@ -36,9 +36,8 @@ except Exception:  # pragma: no cover - import guard
 HUB_HASH = bytes.fromhex("b29de9f746bd9d7a421ee84f3e0a6941")   # #general
 PROP_HASH = bytes.fromhex("90ab9d448f17f3a121dc0f1230af39be")  # propagation
 ECHO_HASH = bytes.fromhex("a9bb788a6a9723d709de2d5b321c2a7e")  # echo beacon
-# LoRa-Relay: announces over LoRa every 20s, reposts to #general over TCP and
-# fans #general back to LoRa leaves. On LoRa we target THIS (not the hub) with
-# OPPORTUNISTIC — the only thing that works over slow LoRa.
+# LoRa-Relay: bridges #general between LoRa and TCP. On LoRa we target THIS (not
+# the hub) with OPPORTUNISTIC — the only thing that works over slow LoRa.
 RELAY_HASH = bytes.fromhex("ddcd11421ae8b01d4fc58368c3038208")
 
 # Direct-mesh #general channel: a Reticulum GROUP destination shared by ALL

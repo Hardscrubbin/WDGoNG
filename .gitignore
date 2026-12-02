@@ -100,3 +100,10 @@ secrets.conf~
 *.key.orig
 *~
 *.swp
+# copies / backups of the same identity files (any suffix)
+.watchdogs_meshcore_key*
+.watchdogs_meshcore.json*
+.watchdogs_reticulum*
+prox_keys.json*
+wpasec_cracked.json*
+*.key.*

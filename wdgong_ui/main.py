@@ -36,23 +36,36 @@ def _ui_prefs_path():
     return os.path.join(os.path.expanduser("~"), ".wdgo", "ui.json")
 
 
-def load_ui_prefs():
-    # the game runs as root and reads the player's folder: never through a link,
-    # never block on a FIFO / device, never more than a small file
+def _read_ui_prefs():
+    """('ok', dict) | ('missing', {}) | ('bad', {}) corrupt JSON | ('unsafe', {}) a
+    file we do not read (link, FIFO, too big) - and therefore never overwrite.
+    The game runs as root and reads the player's folder: never through a link,
+    never blocking on a FIFO / device, never more than a small file."""
     try:
         fd = os.open(_ui_prefs_path(), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return "missing", {}
     except OSError:
-        return {}
+        return "unsafe", {}
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
-            return {}
-        d = json.loads(os.read(fd, 65537).decode("utf-8", "replace"))
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
+            return "unsafe", {}
+        raw = os.read(fd, 65537)
+        if len(raw) > 65536:
+            return "unsafe", {}
+        d = json.loads(raw.decode("utf-8", "replace"))
+        return ("ok", d) if isinstance(d, dict) else ("bad", {})
+    except (ValueError, RecursionError):
+        return "bad", {}
+    except OSError:
+        return "unsafe", {}
     finally:
         os.close(fd)
+
+
+def load_ui_prefs():
+    return _read_ui_prefs()[1]
 
 
 def save_text_size(name):
@@ -61,7 +74,9 @@ def save_text_size(name):
     dfd = -1
     try:
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        d = load_ui_prefs()
+        state, d = _read_ui_prefs()
+        if state == "unsafe":
+            return                           # keep a file we would not read: never replace it blind
         d["text_size"] = name
         # the game runs as root and writes into the player's folder: work relative to
         # the directory opened without following links, through a NEW private temp

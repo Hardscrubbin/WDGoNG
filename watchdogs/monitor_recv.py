@@ -107,17 +107,46 @@ def harden(libc=None, swaps_path: str = "/proc/swaps") -> str:
     return ""
 
 
+class _Timespec(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]   # time_t == long on Linux
+
+
+class _Itimerspec(ctypes.Structure):
+    _fields_ = [("it_interval", _Timespec), ("it_value", _Timespec)]
+
+
+_TFD_TIMER_ABSTIME, _TFD_TIMER_CANCEL_ON_SET = 1, 2
+
+
 class ClockWatch:
     """Tells whether the wall clock was SET since the last look (timerfd with
-    CANCEL_ON_SET); re-arms itself after a jump."""
+    CANCEL_ON_SET); re-arms itself after a jump. Python 3.13+ has os.timerfd_*;
+    older versions get the same two calls from libc."""
 
-    def __init__(self):
-        self.fd = os.timerfd_create(time.CLOCK_REALTIME, flags=os.TFD_NONBLOCK | os.TFD_CLOEXEC)
+    def __init__(self, libc=None):
+        self._libc = None
+        if hasattr(os, "timerfd_create"):
+            self.fd = os.timerfd_create(time.CLOCK_REALTIME, flags=os.TFD_NONBLOCK | os.TFD_CLOEXEC)
+        else:
+            self._libc = libc or _libc()
+            fd = self._libc.timerfd_create(time.CLOCK_REALTIME, os.O_NONBLOCK | os.O_CLOEXEC)
+            if fd < 0:
+                e = ctypes.get_errno() or errno.ENOSYS
+                raise OSError(e, "timerfd_create: %s" % os.strerror(e))
+            self.fd = fd
         self._arm()
 
     def _arm(self):
-        os.timerfd_settime(self.fd, flags=os.TFD_TIMER_ABSTIME | os.TFD_TIMER_CANCEL_ON_SET,
-                           initial=time.time() + 10 ** 8)
+        when = time.time() + 10 ** 8
+        if self._libc is None:
+            os.timerfd_settime(self.fd, flags=os.TFD_TIMER_ABSTIME | os.TFD_TIMER_CANCEL_ON_SET,
+                               initial=when)
+            return
+        spec = _Itimerspec(_Timespec(0, 0), _Timespec(int(when), 0))
+        if self._libc.timerfd_settime(self.fd, _TFD_TIMER_ABSTIME | _TFD_TIMER_CANCEL_ON_SET,
+                                      ctypes.byref(spec), None) != 0:
+            e = ctypes.get_errno() or errno.EINVAL
+            raise OSError(e, "timerfd_settime: %s" % os.strerror(e))
 
     def jumped(self) -> bool:
         try:

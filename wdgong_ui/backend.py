@@ -6117,8 +6117,9 @@ class Backend:
             return "?"
 
     def _git(self, *args) -> list:
-        """A git argv for the game repo. The UI runs as root (sudo); git runs as the
-        login user who owns the checkout and its git credentials, never as root."""
+        """A git argv for the game repo. Started with sudo, git runs as the login
+        user (SUDO_USER) who owns the checkout and its git credentials; without
+        SUDO_USER it runs as the current user."""
         base = ["git", "-C", self._app_dir, *args]
         try:
             if os.geteuid() == 0 and os.environ.get("SUDO_USER"):
@@ -7339,8 +7340,8 @@ class Backend:
                 rows.append((label, "NOT INSTALLED", "fail" if required else "warn"))
 
         v = sys.version_info
-        rows.append(("Python 3.10+", "%d.%d.%d" % (v.major, v.minor, v.micro),
-                     "ok" if v >= (3, 10) else "fail"))
+        rows.append(("Python 3.11+", "%d.%d.%d" % (v.major, v.minor, v.micro),
+                     "ok" if v >= (3, 11) else "warn"))
         dep("raylib", "pyray", True, "__version__")
         dep("pyserial", "serial", True)
         dep("requests", "requests", False)

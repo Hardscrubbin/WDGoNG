@@ -62,7 +62,7 @@ AIO v2 module. For wardriving with attacks you need an ESP32-C5 running
 
 ## Code style
 
-- **Python 3.10+**, no type-checking required but typed signatures
+- **Python 3.11+**, no type-checking required but typed signatures
   welcome.
 - Match the surrounding style of the file you're editing.
 - Keep functions small. `app.py` is already 5000+ lines — please don't

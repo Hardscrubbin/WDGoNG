@@ -82,8 +82,15 @@ def _read_small_json(path, dir_fd=None, limit=65536):
     try:
         st = os.fstat(fd)
         if not _st.S_ISREG(st.st_mode) or st.st_size > limit:
-            raise ValueError("not a small regular file")
-        return json.loads(os.read(fd, limit + 1).decode("utf-8", "replace"))
+            # not corrupt, just not ours to parse: OSError so a save keeps the file
+            raise OSError(errno.EINVAL, "settings file is not a small regular file")
+        raw = os.read(fd, limit + 1)
+        if len(raw) > limit:
+            raise OSError(errno.EFBIG, "settings file grew while being read")
+        try:
+            return json.loads(raw.decode("utf-8", "replace"))
+        except RecursionError:
+            raise ValueError("settings file nests too deeply")
     finally:
         os.close(fd)
 

@@ -12,7 +12,6 @@ Uses ``pinctrl set/get`` directly for instant GPIO toggling.
 import logging
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -36,9 +35,14 @@ GPIO_MAP = {
 _SYS_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 
 
-def _pinctrl() -> str:
+def _pinctrl_path() -> str:
+    """Absolute path of the system pinctrl, '' when there is none."""
     return next((d + "/pinctrl" for d in ("/usr/bin", "/usr/sbin", "/bin", "/sbin")
-                 if os.access(d + "/pinctrl", os.X_OK)), "/usr/bin/pinctrl")
+                 if os.access(d + "/pinctrl", os.X_OK)), "")
+
+
+def _pinctrl() -> str:
+    return _pinctrl_path() or "/usr/bin/pinctrl"     # missing: a path that fails to run
 
 
 _LEVEL_RE = re.compile(r"\|\s*(hi|lo)\b")
@@ -98,7 +102,7 @@ class AioManager:
     @staticmethod
     def is_installed() -> bool:
         """Check if AIO v2 is available (pinctrl present)."""
-        return shutil.which("pinctrl") is not None
+        return bool(_pinctrl_path())
 
     @staticmethod
     def get_status() -> Optional[dict]:
@@ -108,7 +112,7 @@ class AioManager:
         (None = that pin could not be read, state unknown) or *None* if
         pinctrl is not available.
         """
-        if not shutil.which("pinctrl"):
+        if not _pinctrl_path():
             return None
         try:
             status = {}

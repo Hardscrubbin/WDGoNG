@@ -914,6 +914,9 @@ def _idle_for_takeover(s: Sys, iface: str, want_autoconnect_off: bool, nm_held: 
         why = iface_in_use(s, iface, ll_route_ok=owned)
         if why:
             return why
+        d = _daemon_on(s, iface)             # a hostapd / wpa_supplicant started since the preflight
+        if d:
+            return "%s is managed by %s" % (iface, d)
         if foreign_ll6(s, iface):
             return "%s got an IPv6 link-local address" % iface
         # NM's state is read AGAIN after the slow ip/iw checks: a connection the

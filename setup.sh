@@ -10,8 +10,8 @@ set -euo pipefail
 # Often run as root (sudo, or the launcher's dependency self-heal): take system
 # tools (useradd, getent, apt, ...) from the system directories only - never from
 # a user-writable directory early in an inherited $PATH. Same list as sudo's secure_path.
-if [ "$(id -u)" -eq 0 ]; then
-    export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+if [ "${EUID:-1}" -eq 0 ]; then          # bash builtin: no external program before the PATH is pinned
+    export PATH="/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin"
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -65,8 +65,10 @@ echo "[1/8] Checking Python..."
 if command -v python3 &>/dev/null; then
     PY_VER=$(python3 --version 2>&1)
     ok "Found $PY_VER"
-    if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
-        warn "Python 3.11+ recommended: on older versions the Multi-Card AP receive and the Extras hub refresh do not work"
+    # check the interpreter the game really runs (the venv when it already exists)
+    PY_GAME="python3"; [ -x "$SCRIPT_DIR/.venv/bin/python3" ] && PY_GAME="$SCRIPT_DIR/.venv/bin/python3"
+    if ! "$PY_GAME" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+        warn "Python 3.11+ recommended ($PY_GAME is older): the Extras hub refresh needs 3.11"
     fi
 else
     fail "python3 not found! Install Python 3.11+ (e.g. apt install python3)"
