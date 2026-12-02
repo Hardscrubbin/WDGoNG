@@ -4871,8 +4871,10 @@ def main():
             text(monoB, _wd_lbl, _wdx, 104, _wdfs, SUCCESS if _rxw else DIM)
 
             if not mon_iw:      # say so, but still list what was found (e.g. NO DRIVER cards)
-                text(monoB, "'iw' missing: card channels cannot be read - sudo apt install iw, then [R]",
-                     330, 133, 15, WARN)
+                _iwt = "'iw' missing: card channels cannot be read - sudo apt install iw, then [R]"
+                _iwfs = 17
+                while _iwfs > 14 and 330 + tw(monoB, _iwt, _iwfs) > W - 280: _iwfs -= 1
+                text(monoB, clip_px(monoB, _iwt, _iwfs, W - 280 - 330), 330, 133, _iwfs, WARN)
             else:               # regulatory country: under "00" 5 GHz is listen-only everywhere
                 _reg = bk.monitor_region()
                 if _reg == "00":
@@ -4883,8 +4885,8 @@ def main():
                 else:
                     _rgt = ""
                 if _rgt:
-                    _rgfs = 15
-                    while _rgfs > 11 and 330 + tw(monoB, _rgt, _rgfs) > W - 280: _rgfs -= 1
+                    _rgfs = 17
+                    while _rgfs > 14 and 330 + tw(monoB, _rgt, _rgfs) > W - 280: _rgfs -= 1
                     text(monoB, clip_px(monoB, _rgt, _rgfs, W - 280 - 330), 330, 133, _rgfs, _rgc)
             # left hint slot (one at a time, by urgency)
             if bk.monitor_driver_loading():     # [D] load in progress -> re-detect when it finishes
@@ -4954,7 +4956,7 @@ def main():
                     text(mono, _ch, _colx[_ck], _hy, 15, _hdc)
                 draw_line(40, _hy + 22, W - 40, _hy + 22, EDGE)
                 _m2y = line_h(19, 2)                     # the card's 2nd line sits below the 1st
-                _mrh = max(48, _m2y + line_h(14, 4))     # scaled 2-line card height
+                _mrh = max(48, _m2y + line_h(16, 4))     # scaled 2-line card height (2nd line = 16)
                 _rows_fit = max(1, (H - 176 - (_hy + 36)) // _mrh)
                 # cursor + scroll follow each other within the visible window
                 mon_sel = max(0, min(mon_sel, len(mon_cards) - 1))
@@ -5087,7 +5089,7 @@ def main():
                         _s2 = "ch " + _cl + _ff; _c2 = DIM; _f2 = mono
                     # badges move to the START of line 2 so they never collide with the
                     # PHY/IFACE column; drawn in their own colours, separated by " | "
-                    _by = ry + _m2y; _bx2 = _x_model; _bsz = 14
+                    _by = ry + _m2y; _bx2 = _x_model; _bsz = 16
                     _segs = []
                     if _pm:
                         _segs.append(("PIN " + _pm, ICE))
@@ -5108,8 +5110,8 @@ def main():
                     # draw the content after the badges, shrunk then clipped to the row width
                     _avail2 = _xend - _bx2
                     if _s2 and _avail2 > 24:     # skip if badges already filled the row
-                        _fs = 14
-                        while _fs > 10 and tw(_f2, _s2, _fs) > _avail2: _fs -= 1
+                        _fs = 16
+                        while _fs > 12 and tw(_f2, _s2, _fs) > _avail2: _fs -= 1
                         text(_f2, clip_px(_f2, _s2, _fs, _avail2), _bx2, _by, _fs, _c2)
                 _lb = _hy + 36 + _rows_fit * _mrh          # just under the card list
                 if len(mon_cards) > _rows_fit:
@@ -5184,7 +5186,8 @@ def main():
                 text(monoB, "CHANNELS", 44, _ty + 82, 16, DIM)
                 text(mono, "%d usable" % _n_use, 180, _ty + 82, 18, SUCCESS)
                 text(mono, "%d DFS" % _n_dfs, 340, _ty + 82, 18, WARN)
-                text(mono, "%d disabled" % _n_dis, 460, _ty + 82, 18, DANGER)
+                text(mono, "%d disabled" % _n_dis, 460, _ty + 82, 18,
+                     DIM if _n_dis == 0 else DANGER)
                 _un = plan["unassignable"]
                 if _un:
                     _ut = ("NOT COVERED %d: " % len(_un)) + chplan.ranges(_un)
@@ -5207,19 +5210,30 @@ def main():
             # showing there, surface any channel-pin problem from the preview plan
             if mon_msg and t - mon_msg_t < mon_msg_dur:   # driver results linger (~8 s)
                 _mm = mon_msg
-                while len(_mm) > 10 and tw(monoB, _mm, 15) > W - 80:   # cut to width
+                while len(_mm) > 10 and tw(monoB, _mm, 16) > W - 80:   # cut to width
                     _mm = _mm[:-4] + "..."
-                text(monoB, _mm, 40, H - 56, 15, mon_msg_col)
+                text(monoB, _mm, 40, H - 56, 16, mon_msg_col)
             elif plan.get("pin_issues"):
                 _pi = "PIN: " + "; ".join(plan["pin_issues"])
-                while len(_pi) > 10 and tw(monoB, _pi, 15) > W - 80:
+                while len(_pi) > 10 and tw(monoB, _pi, 16) > W - 80:
                     _pi = _pi[:-4] + "..."
-                text(monoB, _pi, 40, H - 56, 15, WARN)
-            _ft = ("[SPC] pick  [P] pin  [ENTER] switch  [S] start/stop  [X] forget pref  "
-                   "[B] band  [LT/RT] dwell  [W] wardrive  [D] driver  [R] detect")
-            _ffs = 15
-            while _ffs > 12 and tw(mono, _ft, _ffs) > W - 60: _ffs -= 1
-            text(mono, _ft, 40, H - 34, _ffs, MAGENTA)
+                text(monoB, _pi, 40, H - 56, 16, WARN)
+            # key legend: one readable line, or split in half onto two lines (second
+            # half on the lower row) rather than shrink below ~15 for the low-vision read
+            _ft1 = "[SPC] pick  [P] pin  [ENTER] switch  [S] start/stop  [X] forget pref"
+            _ft2 = "[B] band  [LT/RT] dwell  [W] wardrive  [D] driver  [R] detect"
+            _ft = _ft1 + "  " + _ft2
+            _ffs = 19
+            while _ffs > 15 and tw(mono, _ft, _ffs) > W - 60: _ffs -= 1
+            if tw(mono, _ft, _ffs) <= W - 60:
+                text(mono, _ft, 40, H - 34, _ffs, MAGENTA)
+            else:
+                _ffs = 19
+                while _ffs > 15 and (tw(mono, _ft1, _ffs) > W - 60
+                                     or tw(mono, _ft2, _ffs) > W - 60): _ffs -= 1
+                _flh = line_h(_ffs, 4)
+                text(mono, _ft1, 40, H - 34 - _flh, _ffs, MAGENTA)
+                text(mono, _ft2, 40, H - 34, _ffs, MAGENTA)
 
         if wl_screen:
             draw_rectangle(0, 0, W, H, C(4, 7, 12, 255))
