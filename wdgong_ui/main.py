@@ -2060,6 +2060,8 @@ def main():
                 if is_key_pressed(KEY_ENTER) and not gl[1]:
                     if bk.game_update_available(): bk.game_update_run()
                     else: bk.check_game_update()
+                if is_key_pressed(KEY_R) and not gl[1]:            # R = reinstall deps into the venv
+                    bk.game_reinstall_run()
         if flash_screen and not confirm_quit:      # flash board picker keys
             fboards = bk.flash_boards()
             if not bk.flash_busy():
@@ -4650,6 +4652,15 @@ def main():
                     text(monoB, "[ENTER] download + install + restart", 24, 150, 18, SUCCESS)
                 else:
                     text(mono, "[ENTER] re-check for updates", 24, 150, 18, DIM)
+                # [R] = reinstall Python deps into the venv. [U]/ENTER only pulls
+                # code; when an update changed requirements.txt (e.g. the WMP map
+                # libs) the deps must be installed too. deps_stale() flags that.
+                if not busy:
+                    _dstale = bk.deps_stale()
+                    text(monoB if _dstale else mono,
+                         "[R] reinstall deps - REQUIRED (dependencies changed)" if _dstale
+                         else "[R] reinstall deps  (if a feature won't load)",
+                         24, 172, 15, WARN if _dstale else DIM)
                 # changelog: each new remote commit, wrapped to the panel width by
                 # measured text width (not char count) and scrolled with UP/DOWN so
                 # long notes always stay inside the panel, above the OUTPUT log.
@@ -4667,16 +4678,16 @@ def main():
                                 _cur = _tst
                         if _cur:
                             _clines.append(_cur)
-                    _cy0 = 212; _clh = line_h(_cfs)
+                    _cy0 = 222; _clh = line_h(_cfs)
                     _cbot = H - 272                    # keep clear of the OUTPUT label
                     _cvis = max(1, (_cbot - _cy0) // _clh)
                     comp_scroll = max(0, min(comp_scroll, max(0, len(_clines) - _cvis)))
                     _hdr = "CHANGELOG  (%d new)" % len(_clog)
-                    text(monoB, _hdr, 24, 184, 17, MAGENTA)
+                    text(monoB, _hdr, 24, 198, 17, MAGENTA)
                     if len(_clines) > _cvis:
                         _si = "%d-%d / %d  [UP/DOWN]" % (comp_scroll + 1,
                               min(len(_clines), comp_scroll + _cvis), len(_clines))
-                        text(mono, _si, 24 + tw(monoB, _hdr, 17) + 20, 186, 14, DIM)
+                        text(mono, _si, 24 + tw(monoB, _hdr, 17) + 20, 200, 14, DIM)
                     for _i, _ln in enumerate(_clines[comp_scroll:comp_scroll + _cvis]):
                         text(mono, _ln, _cx, _cy0 + _i * _clh, _cfs, TXT)
                 log = glog

@@ -322,6 +322,7 @@ class Backend:
         self._game_changelog = []        # subjects of all new remote commits (newest first)
         self._game_check_t = 0.0         # last update-check time (for periodic re-check)
         self._game_restart = False       # set after a successful install -> UI re-execs
+        self._deps_stale_cache = None    # None = not computed yet; bool once checked
         self._backup_busy = False        # export/import in progress
         self._backup_path = ""           # last backup file written
         self._fw_remote = ""            # latest firmware version on GitHub (stripped 'v')
@@ -6221,6 +6222,147 @@ class Backend:
                 if ok:
                     self._game_restart = True
         self._thread(run, "gameupd")
+
+    # ---- dependency (re)install -------------------------------------
+    # [U] is a pure git update and does NOT touch the venv; when an update changes
+    # requirements.txt (e.g. the WMP map libs numpy/zstandard/shapely), the player
+    # presses [R] to install them. We tell [U] from [R] by a hash marker: after a
+    # successful [R] we store the sha256 of the committed requirements.txt in the
+    # venv; deps_stale() is True when that hash is missing/outdated AND the declared
+    # packages aren't actually importable (so a `>=` bump already satisfied never
+    # nags, and an existing good install self-heals its marker without a prompt).
+    def _requirements_path(self) -> str:
+        return os.path.join(self._app_dir, "requirements.txt")
+
+    def _venv_python(self) -> str:
+        p = os.path.join(self._app_dir, ".venv", "bin", "python")
+        return p if os.path.isfile(p) else sys.executable
+
+    def _deps_marker_path(self) -> str:
+        return os.path.join(self._app_dir, ".venv", ".wdgo_deps_sha")
+
+    def _requirements_hash(self) -> str:
+        import hashlib
+        try:
+            with open(self._requirements_path(), "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            return ""
+
+    def _write_deps_marker(self) -> None:
+        try:
+            with open(self._deps_marker_path(), "w") as f:
+                f.write(self._requirements_hash())
+        except OSError:
+            pass
+
+    def _deps_satisfied(self) -> bool:
+        """True when every REQUIRED distribution named in requirements.txt is
+        installed (by its distribution name, which importlib.metadata uses — so
+        dbus-python, Pillow etc. resolve correctly). A line whose comment marks it
+        'optional' is skipped (e.g. segno is a QR nicety with a paste fallback), so
+        its absence never nags the player. Version specifiers aren't enforced here;
+        [R] runs pip to reconcile them."""
+        import importlib.metadata as _md
+        try:
+            with open(self._requirements_path()) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            return True
+        for ln in lines:
+            pkg, _, comment = ln.partition("#")
+            if "optional" in comment.lower():
+                continue                       # optional dep: its absence doesn't break a feature
+            pkg = pkg.strip()
+            if not pkg or pkg.startswith("-"):
+                continue
+            name = re.split(r"[<>=!~;\[ ]", pkg, maxsplit=1)[0].strip()
+            if not name:
+                continue
+            try:
+                _md.version(name)
+            except _md.PackageNotFoundError:
+                return False
+            except Exception:
+                pass
+        return True
+
+    def deps_stale(self) -> bool:
+        """Whether [R] (dependency reinstall) is needed. Cached; cheap after the
+        first call."""
+        if self._deps_stale_cache is not None:
+            return self._deps_stale_cache
+        cur = self._requirements_hash()
+        if not cur:
+            self._deps_stale_cache = False
+            return False
+        try:
+            with open(self._deps_marker_path()) as f:
+                saved = f.read().strip()
+        except OSError:
+            saved = ""
+        if saved == cur:
+            self._deps_stale_cache = False
+        elif self._deps_satisfied():        # reqs changed but all present -> self-heal, no nag
+            self._write_deps_marker()
+            self._deps_stale_cache = False
+        else:
+            self._deps_stale_cache = True
+        return self._deps_stale_cache
+
+    def game_reinstall_run(self) -> None:
+        """[R]: install requirements.txt into the venv (background), then restart.
+        Shares the busy flag with [U] so the two never overlap."""
+        if self._game_busy:
+            return
+        self._game_busy = True
+        self.game_log = ["[DEPS] installing requirements into venv..."]
+
+        def run():
+            ok = False
+            p = None
+            try:
+                import subprocess, signal
+                cmd = [self._venv_python(), "-m", "pip", "install", "--no-input",
+                       "--timeout", "15", "--retries", "1",
+                       "--only-binary=numpy,zstandard,shapely",
+                       "-r", self._requirements_path()]
+                p = subprocess.Popen(cmd, cwd=self._app_dir, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True,
+                                     start_new_session=True)      # own group -> killpg on timeout
+
+                def _watchdog(proc=p):
+                    for _ in range(900):                          # hard 15-min cap even if pip is silent
+                        if proc.poll() is not None:
+                            return
+                        time.sleep(1)
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except Exception:
+                        pass
+                threading.Thread(target=_watchdog, name="deps-wd", daemon=True).start()
+
+                for ln in p.stdout:
+                    ln = ln.rstrip()
+                    if ln:
+                        self.game_log.append(ln[:200])
+                        if len(self.game_log) > 400:
+                            del self.game_log[:200]
+                rc = p.wait()
+                if rc == 0:
+                    self._write_deps_marker()
+                    self._deps_stale_cache = False
+                    ok = True
+                    self.game_log.append("[DEPS] done - restarting...")
+                else:
+                    self.game_log.append("[DEPS] failed (pip exit %d) - see output above" % rc)
+            except Exception as exc:
+                self.game_log.append("[DEPS] error: %s" % exc)
+            finally:
+                self._game_busy = False
+                if ok:
+                    self._game_restart = True
+        self._thread(run, "deps")
 
     # ==================================================================
     # User-data backup / restore — ONE portable file with everything the
