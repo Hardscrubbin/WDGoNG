@@ -12,6 +12,35 @@ minor versions.
 
 ---
 
+## [0.12.13] — 2026-12-02
+
+Multi-Card Monitor: a live access-point counter on every card, and a screen that is easier to read.
+
+### Added
+
+- Multi-Card Monitor: every card shows **APs NOW / TOTAL**, the unique access points it heard in the last 20 s / since the test started. The counter runs in every test; **[W]** only decides whether the observations are also saved as wardrive rows. Without [W] nothing is saved and the observations never leave the card's receiver.
+
+### Changed
+
+- Multi-Card Monitor is easier to read: the key legend is a 2 x 5 table at 17 px (key in magenta, action in light text; top row for the cards, bottom row for the test), the region / 5 GHz listen-only notice has its own centred row, the second line of each card and the hints are larger, and the bottom block (legend, hints, plan panel) is laid out from measured heights so nothing overlaps at large text sizes.
+- "0 disabled" channels are no longer shown in red (zero is fine). The raw "RX n obs" readout is replaced by the AP counter; a card that cannot count with [W] off says so quietly ("AP count n/a").
+- Python 3.11 or newer is now the documented requirement; `setup.sh` warns on older versions. The Multi-Card receive (AP counter, **[W]**) now also works on Python 3.11 and 3.12 (64-bit systems).
+
+### Fixed
+
+- The game no longer closes when the TAB menu stays open on an item long enough for its description to appear (a regression in 0.12.11 and 0.12.12).
+
+### Security
+
+- The per-card table of recently heard access points is bounded, so a flood of spoofed beacons cannot grow it without limit.
+- System tools (`iw`, `ip`, `lsusb`, `pinctrl`) run only from the system directories with a clean `PATH`; `setup.sh` pins a safe `PATH` when it runs as root.
+- The Multi-Card "card in use" check fails closed when the process list or a command line cannot be read, also recognises hostapd `bss=` interfaces, and runs again right before every change to a card (a hostapd or wpa_supplicant started in the meantime stops the start).
+- Settings files (`ui.json`, `radio.json`) are read only as small regular files (no links, no FIFOs) and a file the game will not read is never overwritten; a malformed text size no longer stops the game from starting.
+- Extras hub running as root: a fixed cache directory and fixed accounts, which environment variables can no longer change.
+- More key and identity files the game writes at run time (MeshCore, Reticulum, proximity, WPA-sec results) and their copies are git-ignored and blocked by the pre-commit secret guard, which now scans the full staged files (binary ones too) and stops a commit when it cannot read what is staged.
+
+---
+
 ## [0.12.12] — 2026-12-01
 
 ### Changed
