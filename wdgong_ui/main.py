@@ -4870,11 +4870,14 @@ def main():
             while _wdfs > 11 and _wdx + tw(monoB, _wd_lbl, _wdfs) > W - 40: _wdfs -= 1
             text(monoB, _wd_lbl, _wdx, 104, _wdfs, SUCCESS if _rxw else DIM)
 
+            # --- info row of its own, centred, with air above (BAND/DWELL row ends at 126)
+            # and below (the table header starts at _hy, derived from the row's real
+            # scaled height). The row is always reserved so the table never jumps. ---
+            _rgy = 137
+            _hy = _rgy + line_h(17, 0) + 11
             if not mon_iw:      # say so, but still list what was found (e.g. NO DRIVER cards)
-                _iwt = "'iw' missing: card channels cannot be read - sudo apt install iw, then [R]"
-                _iwfs = 17
-                while _iwfs > 14 and 330 + tw(monoB, _iwt, _iwfs) > W - 280: _iwfs -= 1
-                text(monoB, clip_px(monoB, _iwt, _iwfs, W - 280 - 330), 330, 133, _iwfs, WARN)
+                _rgt = "'iw' missing: card channels cannot be read - sudo apt install iw, then [R]"
+                _rgc = WARN
             else:               # regulatory country: under "00" 5 GHz is listen-only everywhere
                 _reg = bk.monitor_region()
                 if _reg == "00":
@@ -4883,18 +4886,38 @@ def main():
                 elif _reg:
                     _rgt = "region " + _reg; _rgc = DIM
                 else:
-                    _rgt = ""
-                if _rgt:
-                    _rgfs = 17
-                    while _rgfs > 14 and 330 + tw(monoB, _rgt, _rgfs) > W - 280: _rgfs -= 1
-                    text(monoB, clip_px(monoB, _rgt, _rgfs, W - 280 - 330), 330, 133, _rgfs, _rgc)
-            # left hint slot (one at a time, by urgency)
+                    _rgt = ""; _rgc = DIM
+            _rgx0 = _rgx1 = W // 2                 # horizontal span of the centred text
+            if _rgt:
+                _rgfs = 17
+                while _rgfs > 14 and tw(monoB, _rgt, _rgfs) > W - 80: _rgfs -= 1
+                _rgt = clip_px(monoB, _rgt, _rgfs, W - 80)
+                _rgw = int(tw(monoB, _rgt, _rgfs))
+                _rgx0 = (W - _rgw) // 2; _rgx1 = _rgx0 + _rgw
+                if _rgc == WARN:                   # very subtle strip behind a warning
+                    draw_rectangle(24, _rgy - 5, W - 48, line_h(17, 0) + 10, C(255, 176, 32, 14))
+                text(monoB, _rgt, _rgx0, _rgy, _rgfs, _rgc)
+            # side hints share the info row only when there is room beside the centred
+            # text; otherwise they go right-aligned onto the bottom hint row (_hov)
+            _hov = []
+            _lht = ""                              # left slot (one at a time, by urgency)
             if bk.monitor_driver_loading():     # [D] load in progress -> re-detect when it finishes
-                text(monoB, "loading driver... then press [R]", 40, 133, 15, ICE)
+                _lht = "loading driver... then press [R]"
             elif _mon_run and _differs and mon_pick:   # target edited while running -> offer a switch
-                text(monoB, "[ENTER] switch to the picked set", 40, 133, 15, ICE)
+                _lht = "[ENTER] switch to the picked set"
+            if _lht:
+                if 40 + tw(monoB, _lht, 16) + 16 <= _rgx0:
+                    text(monoB, _lht, 40, _rgy, 16, ICE)
+                else:
+                    _hov.append(_lht)
             if bk.monitor_inventory()[3]:      # background read of the cards running
-                text(monoB, "reading cards...", W - 260, 133, 15, ICE)
+                _rhw = int(tw(monoB, "reading cards...", 16))
+                if W - 40 - _rhw - 16 >= _rgx1:
+                    text(monoB, "reading cards...", W - 40 - _rhw, _rgy, 16, ICE)
+                else:
+                    _hov.append("reading cards...")
+            _hovt = "   ".join(_hov)
+            _hovw = (int(tw(monoB, _hovt, 16)) + 20) if _hovt else 0
             # --- bottom block laid out bottom-up from MEASURED heights, so the legend,
             # the transient hint row and the plan panel never overlap at LARGE/XL text.
             # Computed here (before the card list) so _rows_fit and the panel share one
@@ -4934,7 +4957,7 @@ def main():
                 # (CYCLE first, then CHANS, then LINK) instead of drawing off-screen.
                 # APs (now / total) outlives them all; if even that cannot fit it moves
                 # to the start of line 2 as a badge, so the counter is never lost.
-                _hy = 150; _hdc = C(120, 140, 160, 255)
+                _hdc = C(120, 140, 160, 255)    # _hy: set with the info row above
                 _x0 = 40; _xend = W - 40
                 _gap = int(tw(mono, " ", 15)) * 2 + 6
                 def _colw(hdr, vals, vsz, vfont):
@@ -5269,14 +5292,16 @@ def main():
             # showing there, surface any channel-pin problem from the preview plan
             if mon_msg and t - mon_msg_t < mon_msg_dur:   # driver results linger (~8 s)
                 _mm = mon_msg
-                while len(_mm) > 10 and tw(monoB, _mm, 16) > W - 80:   # cut to width
+                while len(_mm) > 10 and tw(monoB, _mm, 16) > W - 80 - _hovw:   # cut to width
                     _mm = _mm[:-4] + "..."
                 text(monoB, _mm, 40, _hint_y, 16, mon_msg_col)
             elif plan.get("pin_issues"):
                 _pi = "PIN: " + "; ".join(plan["pin_issues"])
-                while len(_pi) > 10 and tw(monoB, _pi, 16) > W - 80:
+                while len(_pi) > 10 and tw(monoB, _pi, 16) > W - 80 - _hovw:
                     _pi = _pi[:-4] + "..."
                 text(monoB, _pi, 40, _hint_y, 16, WARN)
+            if _hovt:                              # side hints that had no room up top
+                text(monoB, _hovt, W - 40 - (_hovw - 20), _hint_y, 16, ICE)
             # key legend table (sizes/positions computed with the bottom block, above):
             # key token in bold magenta, the action after it in plain readable text
             draw_line(40, _leg_sep_y, W - 40, _leg_sep_y, EDGE)
